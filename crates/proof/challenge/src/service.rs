@@ -96,10 +96,8 @@ impl ChallengerService {
         );
 
         let verifier_client = AggregateVerifierContractClient::new(l1_provider.clone());
-        let anchor_registry_client = AnchorStateRegistryContractClient::new(
-            config.anchor_state_registry_addr,
-            l1_provider,
-        );
+        let anchor_registry_client =
+            AnchorStateRegistryContractClient::new(config.anchor_state_registry_addr, l1_provider);
         info!(
             address = %config.anchor_state_registry_addr,
             "AnchorStateRegistry client initialized"
