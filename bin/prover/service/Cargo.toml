@@ -30,6 +30,7 @@ base-cli-utils = { workspace = true, features = ["otlp"] }
 jsonrpsee = { workspace = true, features = ["server"] }
 
 # Async
+tokio-util.workspace = true
 tokio = { workspace = true, features = ["full"] }
 
 # Tracing

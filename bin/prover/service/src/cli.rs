@@ -1,16 +1,19 @@
 //! CLI definition for the prover-service JSON-RPC binary.
 
-use std::net::SocketAddr;
+use std::{ffi::OsString, net::SocketAddr};
 
 use base_cli_utils::{LogConfig, RuntimeManager, TraceArgs};
 use base_prover_service::{
     ProverServiceServer, ServerConfig, StatusPoller, WorkerApiConfig, WorkerQueueConfig,
 };
-use base_prover_service_db::{ClaimProofJob, DatabaseConfig, ProofRequestRepo};
+use base_prover_service_db::{
+    ClaimProofJob, DatabaseConfig, ProofRequestRepo, ProverServiceMigrator,
+};
 use base_prover_service_protocol::{ProverRequesterApiServer, ProverWorkerApiServer};
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 use eyre::eyre;
 use jsonrpsee::server::{Server, ServerConfig as JsonRpcServerConfig};
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 base_cli_utils::define_log_args!("BASE_PROVER_SERVICE");
@@ -22,6 +25,10 @@ const DEFAULT_RPC_MAX_BODY_BYTES: u32 = 32 * 1024 * 1024;
 #[derive(Parser)]
 #[command(author, version)]
 pub(crate) struct Cli {
+    /// Optional subcommand; omitting it runs the prover service.
+    #[command(subcommand)]
+    command: Option<Command>,
+
     #[command(flatten)]
     args: ServiceArgs,
 
@@ -36,6 +43,70 @@ pub(crate) struct Cli {
     /// `OpenTelemetry` tracing export configuration.
     #[command(flatten)]
     traces: TraceArgs,
+}
+
+/// Optional subcommands for `base-prover-service`.
+#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    /// Apply embedded `PostgreSQL` migrations and exit.
+    Migrate(MigrateArgs),
+}
+
+/// Arguments for the `migrate` subcommand.
+#[derive(Args, Debug, Clone, Copy, PartialEq, Eq)]
+struct MigrateArgs {
+    /// Record embedded migrations up through this version in `_sqlx_migrations` for an
+    /// already-provisioned database, then apply any newer migrations.
+    #[arg(long, value_name = "VERSION")]
+    baseline: Option<i64>,
+}
+
+/// Standalone CLI parser for `base-prover-service migrate`, avoiding unrelated service and
+/// metrics environment variables.
+#[derive(Parser)]
+#[command(name = "base-prover-service migrate", author, version)]
+struct MigrateCli {
+    #[command(flatten)]
+    migrate: MigrateArgs,
+
+    /// Logging arguments.
+    #[command(flatten)]
+    logging: LogArgs,
+}
+
+/// Parsed top-level command dispatch.
+enum ParsedCli {
+    Serve(Box<Cli>),
+    Migrate(Box<MigrateCli>),
+}
+
+/// Parses CLI arguments and runs the requested command.
+pub(crate) fn run_from_args<I, T>(args: I) -> eyre::Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let parsed = match try_parse_dispatch(args) {
+        Ok(parsed) => parsed,
+        Err(err) => err.exit(),
+    };
+    match parsed {
+        ParsedCli::Serve(cli) => cli.run(),
+        ParsedCli::Migrate(cli) => cli.run(),
+    }
+}
+
+fn try_parse_dispatch<I, T>(args: I) -> Result<ParsedCli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let raw: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if raw.get(1).and_then(|arg| arg.to_str()) == Some("migrate") {
+        let migrate_args = std::iter::once(raw[0].clone()).chain(raw.into_iter().skip(2));
+        return Ok(ParsedCli::Migrate(Box::new(MigrateCli::try_parse_from(migrate_args)?)));
+    }
+    Ok(ParsedCli::Serve(Box::new(Cli::try_parse_from(raw)?)))
 }
 
 /// Prover service for proving Base blocks over JSON-RPC.
@@ -154,18 +225,68 @@ struct ServiceArgs {
 }
 
 impl Cli {
-    /// Run the prover service.
+    /// Run the prover service or an explicit subcommand.
     pub(crate) fn run(self) -> eyre::Result<()> {
-        let Self { args, logging, metrics, traces } = self;
-        base_cli_utils::MetricsConfig::from(metrics).init_with(|| {
+        if let Some(Command::Migrate(migrate)) = self.command {
+            return run_migrations_cli(migrate, self.logging);
+        }
+
+        base_cli_utils::MetricsConfig::from(self.metrics).init_with(|| {
             base_cli_utils::register_version_metrics!();
             base_prover_service::ProverMetrics::init();
         })?;
         RuntimeManager::new().run_until_ctrl_c(async move {
-            LogConfig::from(logging).init_with_trace_args(&traces, &[])?;
-            args.run().await
+            LogConfig::from(self.logging).init_with_trace_args(&self.traces, &[])?;
+            self.args.run().await
         })
     }
+}
+
+impl MigrateCli {
+    fn run(self) -> eyre::Result<()> {
+        run_migrations_cli(self.migrate, self.logging)
+    }
+}
+
+fn run_migrations_cli(migrate: MigrateArgs, logging: LogArgs) -> eyre::Result<()> {
+    RuntimeManager::new().run_until_shutdown(move |cancel| async move {
+        LogConfig::from(logging).init_tracing_subscriber()?;
+        run_migrations(migrate.baseline, cancel).await
+    })
+}
+
+async fn run_migrations(baseline: Option<i64>, cancel: CancellationToken) -> eyre::Result<()> {
+    if let Some(version) = baseline {
+        ProverServiceMigrator::validate_baseline_version(version).map_err(|e| eyre!(e))?;
+    }
+    if cancel.is_cancelled() {
+        return Err(eyre!("database migration cancelled before connecting"));
+    }
+
+    let db_config = DatabaseConfig::from_env().map_err(|e| eyre!(e))?;
+    let pool = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return Err(eyre!("database migration cancelled before connecting"));
+        }
+        res = db_config.init_pool() => res.map_err(|e| eyre!(e))?,
+    };
+
+    let migrate_fut = async {
+        match baseline {
+            Some(version) => ProverServiceMigrator::baseline(&pool, version).await,
+            None => ProverServiceMigrator::run(&pool).await,
+        }
+    };
+
+    let result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(eyre!("database migration cancelled by shutdown signal")),
+        res = migrate_fut => res.map_err(|e| eyre!(e)),
+    };
+
+    pool.close().await;
+    result
 }
 
 impl ServiceArgs {
@@ -392,5 +513,47 @@ mod tests {
     fn abandon_cooldown_base_rejects_values_above_cap() {
         let above_cap = (ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS + 1).to_string();
         assert!(parse(&["--worker-queue-abandon-cooldown-base-seconds", &above_cap]).is_err());
+    }
+
+    #[test]
+    fn migrate_cli_parses_without_service_args_and_supports_baseline() {
+        let plain = MigrateCli::try_parse_from(["base-prover-service"])
+            .expect("bare migrate invocation should parse");
+        assert_eq!(plain.migrate.baseline, None);
+
+        let with_baseline = MigrateCli::try_parse_from(["base-prover-service", "--baseline", "19"])
+            .expect("migrate --baseline should parse");
+        assert_eq!(with_baseline.migrate.baseline, Some(19));
+
+        assert!(
+            MigrateCli::try_parse_from([
+                "base-prover-service",
+                "--rpc-listen-addr",
+                "0.0.0.0:9000"
+            ])
+            .is_err(),
+            "migrate parser must stay isolated from service flags"
+        );
+    }
+
+    #[test]
+    fn dispatch_routes_migrate_subcommand_to_isolated_parser() {
+        let parsed = try_parse_dispatch(["base-prover-service", "migrate", "--baseline", "19"])
+            .expect("migrate dispatch should parse cleanly");
+        match parsed {
+            ParsedCli::Migrate(cli) => assert_eq!(cli.migrate.baseline, Some(19)),
+            ParsedCli::Serve(_) => panic!("expected Migrate dispatch"),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_migrations_exits_with_error_when_cancelled() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = run_migrations(None, cancel)
+            .await
+            .expect_err("cancelled migration must return non-zero error");
+        assert!(err.to_string().contains("cancelled"), "unexpected error: {err}");
     }
 }
