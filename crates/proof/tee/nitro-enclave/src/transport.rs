@@ -54,18 +54,30 @@ const YIELD_EVERY_CHUNKS: usize = 32;
 pub struct Frame;
 
 impl Frame {
+    /// Encode a value as a bincode frame payload without the 8-byte length prefix.
+    pub fn encode<T: serde::Serialize>(value: &T) -> TransportResult<Vec<u8>> {
+        bincode::serde::encode_to_vec(value, bincode::config::standard())
+            .map_err(|e| TransportError::Codec(e.to_string()))
+    }
+
     /// Write a value as a length-prefixed bincode frame.
     pub async fn write<T: serde::Serialize>(
         writer: &mut (impl AsyncWriteExt + Unpin),
         value: &T,
     ) -> TransportResult<()> {
-        let payload = bincode::serde::encode_to_vec(value, bincode::config::standard())
-            .map_err(|e| TransportError::Codec(e.to_string()))?;
+        let payload = Self::encode(value)?;
+        Self::write_encoded(writer, &payload).await
+    }
 
+    /// Write a pre-encoded bincode payload as a length-prefixed frame.
+    pub async fn write_encoded(
+        writer: &mut (impl AsyncWriteExt + Unpin),
+        payload: &[u8],
+    ) -> TransportResult<()> {
         debug!(payload_bytes = payload.len(), "frame write start");
 
         writer.write_u64(payload.len() as u64).await?;
-        Self::write_throttled(writer, &payload).await?;
+        Self::write_throttled(writer, payload).await?;
         writer.flush().await?;
 
         debug!(payload_bytes = payload.len(), "frame write complete");

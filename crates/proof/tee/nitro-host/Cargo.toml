@@ -47,9 +47,10 @@ metrics = { workspace = true, optional = true }
 [dev-dependencies]
 alloy-genesis.workspace = true
 reqwest = { workspace = true, default-features = true }
+metrics-util = { workspace = true, features = ["debugging"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 base-proof-worker = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
-tracing-subscriber = { workspace = true, features = ["fmt"] }
 base-common-genesis = { workspace = true, features = ["serde", "std"] }
 base-proof-primitives = { workspace = true, features = ["test-utils"] }
 

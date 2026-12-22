@@ -100,12 +100,12 @@ impl EnclaveStatsTarget {
     }
 
     #[cfg(test)]
-    fn after_prove_available_permits(&self) -> usize {
+    pub(crate) fn after_prove_available_permits(&self) -> usize {
         self.after_prove_inflight.available_permits()
     }
 
     #[cfg(test)]
-    async fn seen_success(&self) -> bool {
+    pub(crate) async fn seen_success(&self) -> bool {
         *self.poll_state.lock().await
     }
 

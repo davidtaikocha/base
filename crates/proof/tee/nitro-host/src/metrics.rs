@@ -74,13 +74,28 @@ base_metrics::define_metrics! {
     #[describe("Total failed enclave stats polls")]
     #[label(enclave)]
     enclave_stats_errors_total: counter,
+
+    #[describe("Total prove requests rejected with Busy by this enclave")]
+    #[label(enclave)]
+    enclave_busy_rejections_total: counter,
+
+    #[describe("Total Busy rejections from this enclave that fell back to another enclave")]
+    #[label(enclave)]
+    enclave_busy_fallbacks_total: counter,
+
+    #[describe("Total Busy rejections from this enclave where fallback was skipped because the payload was already released")]
+    #[label(enclave)]
+    enclave_busy_payload_dropped_total: counter,
 }
 
 impl NitroHostMetrics {
-    /// Pre-initialize per-enclave error counters to zero so `rate()` and `increase()` observe the
-    /// first stats poll failure.
+    /// Pre-initialize per-enclave counters to zero so `rate()` and `increase()` observe the
+    /// first stats failure, busy rejection, or fallback.
     pub fn init_enclave(enclave: &str) {
         Self::enclave_stats_errors_total(enclave.to_owned()).absolute(0);
+        Self::enclave_busy_rejections_total(enclave.to_owned()).absolute(0);
+        Self::enclave_busy_fallbacks_total(enclave.to_owned()).absolute(0);
+        Self::enclave_busy_payload_dropped_total(enclave.to_owned()).absolute(0);
     }
 
     /// Record an [`EnclaveStats`] snapshot into Prometheus gauges for `enclave`.
@@ -122,5 +137,20 @@ impl NitroHostMetrics {
     pub fn record_error(enclave: &str) {
         Self::enclave_stats_errors_total(enclave.to_owned()).increment(1);
         Self::enclave_stats_up(enclave.to_owned()).set(0.0);
+    }
+
+    /// Record a `Busy` rejection returned by `enclave`.
+    pub fn record_busy_rejection(enclave: &str) {
+        Self::enclave_busy_rejections_total(enclave.to_owned()).increment(1);
+    }
+
+    /// Record a `Busy` rejection from `enclave` that fell back to another enclave.
+    pub fn record_busy_fallback(enclave: &str) {
+        Self::enclave_busy_fallbacks_total(enclave.to_owned()).increment(1);
+    }
+
+    /// Record a `Busy` rejection from `enclave` whose payload was already released before rejection.
+    pub fn record_busy_payload_dropped(enclave: &str) {
+        Self::enclave_busy_payload_dropped_total(enclave.to_owned()).increment(1);
     }
 }

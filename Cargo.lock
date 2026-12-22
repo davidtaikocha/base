@@ -5540,6 +5540,7 @@ dependencies = [
  "jsonrpsee",
  "k256 0.13.4",
  "metrics",
+ "metrics-util",
  "reqwest 0.13.4",
  "thiserror 2.0.21",
  "tokio",

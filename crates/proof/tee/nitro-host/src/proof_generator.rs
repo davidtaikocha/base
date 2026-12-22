@@ -192,10 +192,10 @@ where
             Ok(generated) => generated,
             Err(error) => {
                 match error {
-                    ProofGeneratorError::Generate {
-                        source: NitroEnclavePoolError::Prover(_),
-                        ..
-                    } => self.abandon(&request, &error).await,
+                    // Claiming already incremented the server's attempt counter; abandoning now
+                    // hands the job to healthy peer workers immediately and records the server's
+                    // per-job worker cooldown rather than holding the lease until expiry.
+                    ProofGeneratorError::Generate { .. } => self.abandon(&request, &error).await,
                     ProofGeneratorError::Shutdown { .. } => {
                         timeout(NITRO_SHUTDOWN_ABANDON_TIMEOUT, self.abandon(&request, &error))
                             .await
@@ -959,5 +959,64 @@ mod tests {
             "handle_claimed_job must reuse the claim reservation instead of re-checking registration"
         );
         assert_eq!(client.abandons().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn back_to_back_claim_once_does_not_overclaim_when_one_of_two_enclaves_is_cooling_down() {
+        let clients = (0..2)
+            .map(|_| {
+                Arc::new(EnclaveClient::in_process(Arc::new(EnclaveServer::new_local().unwrap())))
+            })
+            .collect();
+        let pool = Arc::new(NitroEnclavePool::new_multi(test_prover_config(), clients));
+        pool.mark_enclave_busy_for_test(0);
+
+        let submit_client = MockWorkerClient::new(claimed_tee_job());
+        let generator = Arc::new(ProofGenerator::new(
+            Arc::clone(&pool),
+            ProofSubmitter::new(submit_client),
+            ProofGeneratorHeartbeatConfig::default(),
+        ));
+        let discovery_client = base_proof_worker::test_utils::MockDiscoveryClient::new(
+            Some(claimed_tee_job()),
+            vec![],
+        );
+        let discovery = base_proof_worker::JobDiscovery::new(
+            discovery_client.clone(),
+            generator,
+            base_proof_worker::JobDiscoveryConfig::tee(TEST_WORKER_ID, vec![TeeKind::AwsNitro])
+                .with_max_concurrent_jobs(2),
+        );
+
+        let first = discovery.claim_once().await.expect("first claim should succeed");
+        let base_proof_worker::JobDiscoveryPollOutcome::Claimed { task } = first else {
+            panic!("expected first claim to succeed for the one ready enclave");
+        };
+
+        // Even before the spawned task polls, the second claim must see no remaining enclave capacity.
+        let second = discovery.claim_once().await.expect("second claim should succeed");
+        assert!(matches!(second, base_proof_worker::JobDiscoveryPollOutcome::Empty));
+        assert_eq!(discovery_client.get_next_requests().len(), 1);
+        drop(task);
+    }
+
+    #[tokio::test]
+    async fn busy_pool_generation_abandons_claim_immediately() {
+        let pool = Arc::new(test_pool());
+        let _permit = pool.acquire_enclave_permit_for_test(0);
+        let client = MockWorkerClient::new(claimed_tee_job());
+        let generator = ProofGenerator::new(
+            pool,
+            ProofSubmitter::new(client.clone()),
+            ProofGeneratorHeartbeatConfig::default(),
+        );
+
+        let err = generator.generate_and_submit(claimed_tee_job()).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ProofGeneratorError::Generate { source: NitroEnclavePoolError::Busy, .. }
+        ));
+        assert_eq!(client.abandons().len(), 1);
+        assert_eq!(client.submission_count(), 0);
     }
 }

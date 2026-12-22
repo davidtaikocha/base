@@ -9,6 +9,15 @@ use crate::{
     metrics::proof_guard,
 };
 
+/// Outcome of the proving step executed by [`ProofRunner::prove_block_with`].
+#[derive(Debug)]
+pub enum ProveOutcome<T> {
+    /// A proof was produced for the built witness.
+    Proved(T),
+    /// The backend was at capacity and rejected the built witness without proving it.
+    Busy,
+}
+
 /// Orchestrates witness generation ([`Host`]) and proving with a shared L1 header cache.
 ///
 /// Long-lived — holds static config and a shared L1 header cache across requests.
@@ -43,21 +52,23 @@ impl ProofRunner {
     /// 3. Runs witness generation into `oracle` with a shared L1 header cache
     /// 4. Hands the populated oracle to `prove`
     ///
-    /// Duration histograms (`witness_build_duration_seconds`, `prover_duration_seconds`, and
-    /// `proof_duration_seconds`) are recorded only once their phase completes and omitted on
-    /// cancellation/drop (matching [`Metrics::OUTCOME_DROPPED`]) so aborts do not skew latency
-    /// histograms.
+    /// Records `requests_result_total` with [`Metrics::OUTCOME_BUSY`] when `prove` returns
+    /// [`ProveOutcome::Busy`]. Duration histograms (`witness_build_duration_seconds`,
+    /// `prover_duration_seconds`, and `proof_duration_seconds`) are recorded only once their phase
+    /// completes and omitted on cancellation/drop (matching [`Metrics::OUTCOME_DROPPED`]);
+    /// `prover_duration_seconds` and `proof_duration_seconds` are also omitted on
+    /// [`ProveOutcome::Busy`] so capacity rejections and aborts do not skew latency histograms.
     pub async fn prove_block_with<O, T, E, F, Fut>(
         &self,
         request: ProofRequest,
         oracle: O,
         prover_label: &'static str,
         prove: F,
-    ) -> Result<T, ProverError<E>>
+    ) -> Result<ProveOutcome<T>, ProverError<E>>
     where
         O: WitnessOracle + fmt::Debug + Send + Sync + 'static,
         F: FnOnce(O) -> Fut,
-        Fut: Future<Output = Result<T, E>>,
+        Fut: Future<Output = Result<ProveOutcome<T>, E>>,
     {
         let l2_block = request.claimed_l2_block_number;
         let host = Host::new(HostConfig { request, prover: self.config.clone() });
@@ -76,11 +87,11 @@ impl ProofRunner {
         prover_label: &'static str,
         build_witness: W,
         prove: F,
-    ) -> Result<T, ProverError<E>>
+    ) -> Result<ProveOutcome<T>, ProverError<E>>
     where
         W: Future<Output = Result<O, HostError>>,
         F: FnOnce(O) -> Fut,
-        Fut: Future<Output = Result<T, E>>,
+        Fut: Future<Output = Result<ProveOutcome<T>, E>>,
     {
         Metrics::requests_total(Metrics::MODE_ONLINE).increment(1);
         let mut guard = proof_guard!();
@@ -97,22 +108,28 @@ impl ProofRunner {
                 let oracle = oracle?;
 
                 let prove_start = Instant::now();
-                let result = prove(oracle).await;
-                Metrics::prover_duration_seconds().record(prove_start.elapsed().as_secs_f64());
-                result.map_err(ProverError::Backend)
+                let outcome = prove(oracle).await;
+                if !matches!(outcome, Ok(ProveOutcome::Busy)) {
+                    Metrics::prover_duration_seconds().record(prove_start.elapsed().as_secs_f64());
+                }
+                outcome.map_err(ProverError::Backend)
             }
             .instrument(info_span!("proof_request", l2_block)),
         )
         .await;
 
-        Metrics::proof_duration_seconds().record(proof_start.elapsed().as_secs_f64());
+        if !matches!(result, Ok(ProveOutcome::Busy)) {
+            Metrics::proof_duration_seconds().record(proof_start.elapsed().as_secs_f64());
+        }
+
         guard.set_outcome(Self::outcome_label(&result));
         result
     }
 
-    const fn outcome_label<T, E>(result: &Result<T, ProverError<E>>) -> &'static str {
+    const fn outcome_label<T, E>(result: &Result<ProveOutcome<T>, ProverError<E>>) -> &'static str {
         match result {
-            Ok(_) => Metrics::OUTCOME_SUCCESS,
+            Ok(ProveOutcome::Proved(_)) => Metrics::OUTCOME_SUCCESS,
+            Ok(ProveOutcome::Busy) => Metrics::OUTCOME_BUSY,
             Err(ProverError::Host(_)) => Metrics::OUTCOME_WITNESS_ERROR,
             Err(ProverError::Backend(_)) => Metrics::OUTCOME_PROVE_ERROR,
         }
@@ -209,7 +226,7 @@ mod tests {
         let err = runner
             .prove_block_with(ProofRequest::for_tests(10, 1), NoopOracle::default(), "test", |_| {
                 called = true;
-                async { Ok::<_, NoopError>(()) }
+                async { Ok::<_, NoopError>(ProveOutcome::<()>::Busy) }
             })
             .await
             .unwrap_err();
@@ -219,7 +236,7 @@ mod tests {
 
     #[cfg(feature = "metrics")]
     #[tokio::test]
-    async fn run_with_witness_records_outcomes_and_skips_histograms_on_drop() {
+    async fn run_with_witness_records_outcomes_and_skips_histograms_on_busy_and_drop() {
         fn outcome_count(
             snapshot: &[(
                 metrics_util::CompositeKey,
@@ -281,10 +298,10 @@ mod tests {
                 10,
                 "test",
                 async { Ok(NoopOracle::default()) },
-                |_| async { Ok::<_, NoopError>(42u64) },
+                |_| async { Ok::<_, NoopError>(ProveOutcome::Proved(42u64)) },
             )
             .await;
-            assert_eq!(res.unwrap(), 42);
+            assert!(matches!(res, Ok(ProveOutcome::Proved(42))));
             let snapshot = recorder.snapshotter().snapshot().into_vec();
             assert_eq!(outcome_count(&snapshot, Metrics::OUTCOME_SUCCESS), 1);
             assert_eq!(
@@ -295,6 +312,29 @@ mod tests {
             assert_eq!(histogram_samples(&snapshot, "base_proof_host.prover_duration_seconds"), 1);
         }
 
+        // Busy records busy outcome and witness duration, but skips proof and prover duration
+        // histograms.
+        {
+            let recorder = DebuggingRecorder::new();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let res = ProofRunner::run_with_witness(
+                11,
+                "test",
+                async { Ok(NoopOracle::default()) },
+                |_| async { Ok::<_, NoopError>(ProveOutcome::<()>::Busy) },
+            )
+            .await;
+            assert!(matches!(res, Ok(ProveOutcome::Busy)));
+            let snapshot = recorder.snapshotter().snapshot().into_vec();
+            assert_eq!(outcome_count(&snapshot, Metrics::OUTCOME_BUSY), 1);
+            assert_eq!(
+                histogram_samples(&snapshot, "base_proof_host.witness_build_duration_seconds"),
+                1
+            );
+            assert_eq!(histogram_samples(&snapshot, "base_proof_host.proof_duration_seconds"), 0);
+            assert_eq!(histogram_samples(&snapshot, "base_proof_host.prover_duration_seconds"), 0);
+        }
+
         // Backend error records prove_error outcome and all three duration histograms.
         {
             let recorder = DebuggingRecorder::new();
@@ -303,7 +343,7 @@ mod tests {
                 12,
                 "test",
                 async { Ok(NoopOracle::default()) },
-                |_| async { Err::<(), _>(NoopError) },
+                |_| async { Err::<ProveOutcome<()>, _>(NoopError) },
             )
             .await;
             assert!(matches!(res, Err(ProverError::Backend(NoopError))));
@@ -322,13 +362,14 @@ mod tests {
         {
             let recorder = DebuggingRecorder::new();
             let _guard = metrics::set_default_local_recorder(&recorder);
-            let res: Result<(), ProverError<NoopError>> = ProofRunner::run_with_witness(
-                13,
-                "test",
-                async { Err::<NoopOracle, _>(HostError::Custom("rpc".into())) },
-                |_| async { Ok(()) },
-            )
-            .await;
+            let res: Result<ProveOutcome<()>, ProverError<NoopError>> =
+                ProofRunner::run_with_witness(
+                    13,
+                    "test",
+                    async { Err::<NoopOracle, _>(HostError::Custom("rpc".into())) },
+                    |_| async { Ok(ProveOutcome::Busy) },
+                )
+                .await;
             assert!(matches!(res, Err(ProverError::Host(_))));
             let snapshot = recorder.snapshotter().snapshot().into_vec();
             assert_eq!(outcome_count(&snapshot, Metrics::OUTCOME_WITNESS_ERROR), 1);
@@ -350,7 +391,7 @@ mod tests {
                     14,
                     "test",
                     std::future::pending::<Result<NoopOracle, HostError>>(),
-                    |_| async { Ok::<_, NoopError>(()) },
+                    |_| async { Ok::<_, NoopError>(ProveOutcome::<()>::Busy) },
                 ));
                 let state = poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
                 assert!(state.is_pending());
@@ -375,7 +416,7 @@ mod tests {
                     15,
                     "test",
                     async { Ok(NoopOracle::default()) },
-                    |_| std::future::pending::<Result<(), NoopError>>(),
+                    |_| std::future::pending::<Result<ProveOutcome<()>, NoopError>>(),
                 ));
                 let state = poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
                 assert!(state.is_pending());

@@ -53,6 +53,69 @@ pub enum EnclaveLinkError {
     Enclave(#[from] EnclaveFailure),
 }
 
+/// Pre-encoded [`EnclaveRequest::Prove`] payload that can be retried across enclaves without
+/// re-serializing the witness.
+#[derive(Debug)]
+pub struct EncodedProveRequest {
+    payload: Vec<u8>,
+    preimage_count: usize,
+    total_value_bytes: usize,
+}
+
+impl EncodedProveRequest {
+    /// Validates and encodes witness preimages into a bincode frame payload, dropping the source
+    /// preimages once encoded.
+    pub fn encode(preimages: Vec<(PreimageKey, Vec<u8>)>) -> Result<Self, EnclaveLinkError> {
+        let preimage_count = preimages.len();
+        let total_value_bytes = preimages.iter().map(|(_, value)| value.len()).sum();
+        let request = EnclaveRequest::Prove(preimages);
+        request.validate()?;
+        let payload = Frame::encode(&request)?;
+        Ok(Self { payload, preimage_count, total_value_bytes })
+    }
+
+    /// Returns the encoded bincode payload length in bytes.
+    pub const fn payload_len(&self) -> usize {
+        self.payload.len()
+    }
+
+    /// Returns the number of preimages encoded in this request.
+    pub const fn preimage_count(&self) -> usize {
+        self.preimage_count
+    }
+
+    /// Returns the sum of encoded preimage value lengths in bytes.
+    pub const fn total_value_bytes(&self) -> usize {
+        self.total_value_bytes
+    }
+}
+
+/// Policy for retaining an encoded prove payload across a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadRetention {
+    /// Drop the payload as soon as the upload finishes or aborts.
+    ///
+    /// Use this when no fallback enclave remains so up to 32 `MiB` of witness bytes are not held in
+    /// memory during proving or recovery reads.
+    DropAfterWrite,
+    /// Retain payloads across mid-upload rejections and up to 32 `MiB` across the post-write wait so
+    /// a `Busy` rejection can fall back to another enclave without rebuilding or re-encoding.
+    RetainForFallback,
+}
+
+/// Outcome of sending an [`EncodedProveRequest`] to one enclave.
+#[derive(Debug)]
+pub enum ProveEncodedOutcome {
+    /// The enclave proved the witness.
+    Proved(Box<ProofResult>),
+    /// The enclave rejected the request with [`EnclaveFailure::Busy`].
+    ///
+    /// Carries the encoded request back when it was still retained (either because rejection arrived
+    /// mid-upload or because the payload fit within the post-write retention cap), so callers can
+    /// fall back to another enclave without rebuilding or re-encoding the witness.
+    Busy(Option<EncodedProveRequest>),
+}
+
 /// Where an [`EnclaveClient`] reaches its enclave.
 #[derive(Debug, Clone)]
 pub enum EnclaveConnector {
@@ -94,6 +157,13 @@ impl EnclaveClient {
     /// Deadline for reading a typed rejection frame after a write fails with an I/O error.
     const REJECTION_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
+    /// Maximum encoded prove payload retained across the post-write response wait.
+    ///
+    /// Sized above the enclave rejection drain window plus kernel vsock buffers so medium payloads
+    /// whose write completes before `Busy` arrives can still fall back, while multi-GiB witnesses
+    /// are freed immediately after upload finishes.
+    const RETAIN_PAYLOAD_AFTER_WRITE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
     /// Create a client for a Nitro Enclave at the given vsock endpoint.
     #[cfg(target_os = "linux")]
     pub const fn vsock(cid: u32, port: u32) -> Self {
@@ -122,23 +192,24 @@ impl EnclaveClient {
         &self,
         preimages: Vec<(PreimageKey, Vec<u8>)>,
     ) -> Result<ProofResult, EnclaveLinkError> {
-        let (cid, port) = match &self.connector {
-            #[cfg(target_os = "linux")]
-            EnclaveConnector::Vsock { cid, port } => (Some(*cid), Some(*port)),
-            EnclaveConnector::InProcess(_) => (None::<u32>, None::<u32>),
-        };
-        info!(
-            preimage_count = preimages.len(),
-            cid,
-            port,
-            in_process = matches!(self.connector, EnclaveConnector::InProcess(_)),
-            total_value_bytes = preimages.iter().map(|(_, v)| v.len()).sum::<usize>(),
-            "sending prove request to enclave"
-        );
-        match self.call(EnclaveRequest::Prove(preimages), None).await? {
-            EnclaveResponse::Prove(result) => Ok(*result),
-            _ => Err(EnclaveLinkError::UnexpectedResponse { expected: "prove" }),
+        let encoded = EncodedProveRequest::encode(preimages)?;
+        match self.send_prove_encoded(encoded, PayloadRetention::DropAfterWrite).await? {
+            ProveEncodedOutcome::Proved(result) => Ok(*result),
+            ProveEncodedOutcome::Busy(_) => Err(EnclaveFailure::Busy.into()),
         }
+    }
+
+    /// Send a pre-encoded prove request to the enclave.
+    ///
+    /// Returns [`ProveEncodedOutcome::Busy`] with the retained payload when the enclave rejects the
+    /// request as busy before the payload is dropped, enabling fallback to another enclave without
+    /// rebuilding or re-encoding the witness.
+    pub async fn prove_encoded(
+        &self,
+        request: EncodedProveRequest,
+        retention: PayloadRetention,
+    ) -> Result<ProveEncodedOutcome, EnclaveLinkError> {
+        self.send_prove_encoded(request, retention).await
     }
 
     /// Return the 65-byte uncompressed ECDSA public key of the enclave signer.
@@ -193,12 +264,58 @@ impl EnclaveClient {
         request.validate()?;
         let operation = request.operation();
         let is_prove = matches!(request, EnclaveRequest::Prove(_));
+        let payload = Frame::encode(&request)?;
+        drop(request);
+        let (response, _) =
+            Self::exchange_raw(stream, payload, operation, response_timeout, None).await?;
+        Self::decode_response(response, is_prove)
+    }
+
+    #[cfg(test)]
+    async fn exchange_encoded(
+        stream: impl AsyncRead + AsyncWrite + Unpin,
+        request: EncodedProveRequest,
+        response_timeout: Option<Duration>,
+        retention: PayloadRetention,
+    ) -> Result<ProveEncodedOutcome, EnclaveLinkError> {
+        let preimage_count = request.preimage_count;
+        let total_value_bytes = request.total_value_bytes;
+        let (response, retained_payload) = Self::exchange_raw(
+            stream,
+            request.payload,
+            "prove",
+            response_timeout,
+            Self::retention_limit(retention),
+        )
+        .await?;
+        Self::decode_prove_encoded_outcome(
+            response,
+            retained_payload,
+            preimage_count,
+            total_value_bytes,
+        )
+    }
+
+    const fn retention_limit(retention: PayloadRetention) -> Option<usize> {
+        match retention {
+            PayloadRetention::DropAfterWrite => None,
+            PayloadRetention::RetainForFallback => Some(Self::RETAIN_PAYLOAD_AFTER_WRITE_MAX_BYTES),
+        }
+    }
+
+    async fn exchange_raw(
+        stream: impl AsyncRead + AsyncWrite + Unpin,
+        payload: Vec<u8>,
+        operation: &'static str,
+        response_timeout: Option<Duration>,
+        retain_after_write_max_bytes: Option<usize>,
+    ) -> Result<(EnclaveResponse, Option<Vec<u8>>), EnclaveLinkError> {
         let (mut reader, mut writer) = split(stream);
         let read_fut = Frame::read::<EnclaveResponse>(&mut reader);
         tokio::pin!(read_fut);
 
         let early_response = {
-            let write_fut = Frame::write(&mut writer, &request);
+            let write_fut = Frame::write_encoded(&mut writer, &payload);
             tokio::pin!(write_fut);
             tokio::select! {
                 biased;
@@ -210,29 +327,46 @@ impl EnclaveClient {
                 },
             }
         };
-        drop(request);
 
-        let response = match early_response {
-            Ok(Some(result)) => result?,
+        match early_response {
+            Ok(Some(result)) => {
+                let retained_payload = retain_after_write_max_bytes.map(|_| payload);
+                Ok((result?, retained_payload))
+            }
             Err(write_err) => {
+                // Keep `payload` alive across the recovery read only when fallback retention is
+                // requested, so a mid-upload write failure that recovers `EnclaveFailure::Busy`
+                // still returns `Some(payload)` above the post-write cap.
+                let retained_payload = retain_after_write_max_bytes.map(|_| payload);
                 let limit = response_timeout
                     .map_or(Self::REJECTION_READ_TIMEOUT, |d| d.min(Self::REJECTION_READ_TIMEOUT));
                 match timeout(limit, &mut read_fut).await {
                     Ok(Ok(
                         response @ (EnclaveResponse::Failure(_) | EnclaveResponse::Error(_)),
-                    )) => response,
-                    Ok(Err(codec_err @ TransportError::Codec(_))) => return Err(codec_err.into()),
-                    _ => return Err(write_err.into()),
+                    )) => Ok((response, retained_payload)),
+                    Ok(Err(codec_err @ TransportError::Codec(_))) => Err(codec_err.into()),
+                    _ => Err(write_err.into()),
                 }
             }
-            Ok(None) => match response_timeout {
-                Some(limit) => timeout(limit, read_fut)
-                    .await
-                    .map_err(|_| EnclaveLinkError::Timeout { operation })??,
-                None => read_fut.await?,
-            },
-        };
+            Ok(None) => {
+                let retained_payload = retain_after_write_max_bytes
+                    .filter(|&cap| payload.len() <= cap)
+                    .map(|_| payload);
+                let response = match response_timeout {
+                    Some(limit) => timeout(limit, read_fut)
+                        .await
+                        .map_err(|_| EnclaveLinkError::Timeout { operation })??,
+                    None => read_fut.await?,
+                };
+                Ok((response, retained_payload))
+            }
+        }
+    }
 
+    fn decode_response(
+        response: EnclaveResponse,
+        is_prove: bool,
+    ) -> Result<EnclaveResponse, EnclaveLinkError> {
         match response {
             EnclaveResponse::Failure(failure) => Err(failure.into()),
             EnclaveResponse::Error(message) => Err(if is_prove {
@@ -245,12 +379,75 @@ impl EnclaveClient {
         }
     }
 
+    fn decode_prove_encoded_outcome(
+        response: EnclaveResponse,
+        retained_payload: Option<Vec<u8>>,
+        preimage_count: usize,
+        total_value_bytes: usize,
+    ) -> Result<ProveEncodedOutcome, EnclaveLinkError> {
+        if matches!(response, EnclaveResponse::Failure(EnclaveFailure::Busy)) {
+            return Ok(ProveEncodedOutcome::Busy(retained_payload.map(|payload| {
+                EncodedProveRequest { payload, preimage_count, total_value_bytes }
+            })));
+        }
+        match Self::decode_response(response, true)? {
+            EnclaveResponse::Prove(result) => Ok(ProveEncodedOutcome::Proved(result)),
+            _ => Err(EnclaveLinkError::UnexpectedResponse { expected: "prove" }),
+        }
+    }
+
     async fn call(
         &self,
         request: EnclaveRequest,
         response_timeout: Option<Duration>,
     ) -> Result<EnclaveResponse, EnclaveLinkError> {
         request.validate()?;
+        let operation = request.operation();
+        let is_prove = matches!(request, EnclaveRequest::Prove(_));
+        let payload = Frame::encode(&request)?;
+        drop(request);
+        let (response, _) = self.call_raw(payload, operation, response_timeout, None).await?;
+        Self::decode_response(response, is_prove)
+    }
+
+    async fn send_prove_encoded(
+        &self,
+        request: EncodedProveRequest,
+        retention: PayloadRetention,
+    ) -> Result<ProveEncodedOutcome, EnclaveLinkError> {
+        let (cid, port) = match &self.connector {
+            #[cfg(target_os = "linux")]
+            EnclaveConnector::Vsock { cid, port } => (Some(*cid), Some(*port)),
+            EnclaveConnector::InProcess(_) => (None::<u32>, None::<u32>),
+        };
+        info!(
+            preimage_count = request.preimage_count,
+            cid,
+            port,
+            in_process = matches!(self.connector, EnclaveConnector::InProcess(_)),
+            total_value_bytes = request.total_value_bytes,
+            payload_bytes = request.payload.len(),
+            "sending prove request to enclave"
+        );
+        let preimage_count = request.preimage_count;
+        let total_value_bytes = request.total_value_bytes;
+        let (response, retained_payload) =
+            self.call_raw(request.payload, "prove", None, Self::retention_limit(retention)).await?;
+        Self::decode_prove_encoded_outcome(
+            response,
+            retained_payload,
+            preimage_count,
+            total_value_bytes,
+        )
+    }
+
+    async fn call_raw(
+        &self,
+        payload: Vec<u8>,
+        operation: &'static str,
+        response_timeout: Option<Duration>,
+        retain_after_write_max_bytes: Option<usize>,
+    ) -> Result<(EnclaveResponse, Option<Vec<u8>>), EnclaveLinkError> {
         match &self.connector {
             #[cfg(target_os = "linux")]
             EnclaveConnector::Vsock { cid, port } => {
@@ -261,12 +458,25 @@ impl EnclaveClient {
                 .await
                 .map_err(|_| EnclaveLinkError::ConnectTimeout)?
                 .map_err(EnclaveLinkError::ConnectFailed)?;
-                Self::exchange(stream, request, response_timeout).await
+                Self::exchange_raw(
+                    stream,
+                    payload,
+                    operation,
+                    response_timeout,
+                    retain_after_write_max_bytes,
+                )
+                .await
             }
             EnclaveConnector::InProcess(server) => {
                 let (stream, enclave_end) = duplex(Self::IN_PROCESS_BUFFER_BYTES);
                 let handler = EnclaveHandler::new(Arc::clone(server));
-                let exchange = Self::exchange(stream, request, response_timeout);
+                let exchange = Self::exchange_raw(
+                    stream,
+                    payload,
+                    operation,
+                    response_timeout,
+                    retain_after_write_max_bytes,
+                );
                 tokio::pin!(exchange);
                 tokio::select! {
                     result = &mut exchange => result,
@@ -687,5 +897,130 @@ mod tests {
             matches!(err, EnclaveLinkError::Frame(TransportError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::BrokenPipe),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn exchange_encoded_retains_payload_on_post_write_busy_below_cap() {
+        let (host, mut enclave) = duplex(64 * 1024);
+        let peer = tokio::spawn(async move {
+            let _: EnclaveRequest = Frame::read(&mut enclave).await.unwrap();
+            Frame::write(&mut enclave, &EnclaveResponse::Failure(EnclaveFailure::Busy))
+                .await
+                .unwrap();
+        });
+        let key = PreimageKey::new([3; 32], PreimageKeyType::Local);
+        let encoded = EncodedProveRequest::encode(vec![(key, vec![0xCD; 1024])]).unwrap();
+        let expected_len = encoded.payload_len();
+        let outcome = EnclaveClient::exchange_encoded(
+            host,
+            encoded,
+            None,
+            PayloadRetention::RetainForFallback,
+        )
+        .await
+        .unwrap();
+        peer.await.unwrap();
+        let ProveEncodedOutcome::Busy(Some(retained)) = outcome else {
+            panic!("expected Busy with retained payload, got {outcome:?}");
+        };
+        assert_eq!(retained.payload_len(), expected_len);
+        assert_eq!(retained.preimage_count(), 1);
+        assert_eq!(retained.total_value_bytes(), 1024);
+    }
+
+    #[tokio::test]
+    async fn exchange_encoded_drops_payload_on_post_write_busy_above_cap() {
+        let cap = EnclaveClient::RETAIN_PAYLOAD_AFTER_WRITE_MAX_BYTES;
+        let (host, mut enclave) = duplex(256 * 1024);
+        let peer = tokio::spawn(async move {
+            let _: EnclaveRequest = Frame::read(&mut enclave).await.unwrap();
+            Frame::write(&mut enclave, &EnclaveResponse::Failure(EnclaveFailure::Busy))
+                .await
+                .unwrap();
+        });
+        let key = PreimageKey::new([4; 32], PreimageKeyType::Local);
+        let encoded = EncodedProveRequest::encode(vec![(key, vec![0u8; cap + 1024])]).unwrap();
+        assert!(encoded.payload_len() > cap);
+        let outcome = EnclaveClient::exchange_encoded(
+            host,
+            encoded,
+            None,
+            PayloadRetention::RetainForFallback,
+        )
+        .await
+        .unwrap();
+        peer.await.unwrap();
+        assert!(matches!(outcome, ProveEncodedOutcome::Busy(None)), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn exchange_encoded_retains_large_payload_on_early_busy_rejection() {
+        let cap = EnclaveClient::RETAIN_PAYLOAD_AFTER_WRITE_MAX_BYTES;
+        let (host, mut enclave) = duplex(16 * 1024);
+        let peer = tokio::spawn(async move {
+            let mut header = [0u8; 8];
+            enclave.read_exact(&mut header).await.unwrap();
+            Frame::write(&mut enclave, &EnclaveResponse::Failure(EnclaveFailure::Busy))
+                .await
+                .unwrap();
+        });
+        let key = PreimageKey::new([5; 32], PreimageKeyType::Local);
+        let encoded = EncodedProveRequest::encode(vec![(key, vec![0u8; cap + 1024])]).unwrap();
+        let expected_len = encoded.payload_len();
+        let outcome = EnclaveClient::exchange_encoded(
+            host,
+            encoded,
+            None,
+            PayloadRetention::RetainForFallback,
+        )
+        .await
+        .unwrap();
+        peer.await.unwrap();
+        let ProveEncodedOutcome::Busy(Some(retained)) = outcome else {
+            panic!("expected Busy with retained payload on early rejection, got {outcome:?}");
+        };
+        assert_eq!(retained.payload_len(), expected_len);
+    }
+
+    #[tokio::test]
+    async fn exchange_encoded_retains_large_payload_on_broken_pipe_busy_recovery() {
+        let cap = EnclaveClient::RETAIN_PAYLOAD_AFTER_WRITE_MAX_BYTES;
+        let mut wire = Vec::new();
+        Frame::write(&mut wire, &EnclaveResponse::Failure(EnclaveFailure::Busy)).await.unwrap();
+        let stream = BrokenWriteStream::with_response(wire);
+        let key = PreimageKey::new([6; 32], PreimageKeyType::Local);
+        let encoded = EncodedProveRequest::encode(vec![(key, vec![0u8; cap + 1024])]).unwrap();
+        let expected_len = encoded.payload_len();
+        let outcome = EnclaveClient::exchange_encoded(
+            stream,
+            encoded,
+            None,
+            PayloadRetention::RetainForFallback,
+        )
+        .await
+        .unwrap();
+        let ProveEncodedOutcome::Busy(Some(retained)) = outcome else {
+            panic!("expected Busy with retained payload on BrokenPipe recovery, got {outcome:?}");
+        };
+        assert_eq!(retained.payload_len(), expected_len);
+    }
+
+    #[tokio::test]
+    async fn exchange_encoded_drops_payload_immediately_when_drop_after_write() {
+        let (host, mut enclave) = duplex(64 * 1024);
+        let peer = tokio::spawn(async move {
+            let _: EnclaveRequest = Frame::read(&mut enclave).await.unwrap();
+            Frame::write(&mut enclave, &EnclaveResponse::Failure(EnclaveFailure::Busy))
+                .await
+                .unwrap();
+        });
+        let key = PreimageKey::new([7; 32], PreimageKeyType::Local);
+        let encoded = EncodedProveRequest::encode(vec![(key, vec![0xEF; 1024])]).unwrap();
+        let outcome =
+            EnclaveClient::exchange_encoded(host, encoded, None, PayloadRetention::DropAfterWrite)
+                .await
+                .unwrap();
+        peer.await.unwrap();
+        assert!(matches!(outcome, ProveEncodedOutcome::Busy(None)), "{outcome:?}");
     }
 }
