@@ -23,6 +23,25 @@ use super::{
 /// back off and retry instead of piling up.
 pub const MAX_CONCURRENT_PROOF_REQUESTS_PER_ENCLAVE: usize = 1;
 
+/// RAII reservation of one enclave slot in a [`NitroEnclavePool`].
+///
+/// Acquired before claiming a worker job and handed into [`NitroEnclavePool::prove_with_reservation`]
+/// so concurrent claim polls cannot race for the same enclave permit. Dropping the reservation
+/// releases the enclave permit automatically.
+#[derive(Debug)]
+pub struct EnclaveReservation {
+    index: usize,
+    permit: OwnedSemaphorePermit,
+}
+
+impl EnclaveReservation {
+    /// Returns the zero-based index of the reserved enclave within its pool.
+    #[must_use]
+    pub const fn enclave_index(&self) -> usize {
+        self.index
+    }
+}
+
 struct EnclaveSlot {
     enclave_client: Arc<EnclaveClient>,
     prove_permit: Arc<Semaphore>,
@@ -132,7 +151,54 @@ impl NitroEnclavePool {
     /// Proves one request using the busy-enclave policy.
     pub async fn prove(&self, request: ProofRequest) -> Result<ProofResult, NitroEnclavePoolError> {
         let l2_block = request.claimed_l2_block_number;
-        let (enclave, _permit) = self.acquire_enclave(l2_block).await?;
+        let Some(reservation) =
+            self.try_reserve_enclave().await.map_err(NitroEnclavePoolError::Registration)?
+        else {
+            warn!(l2_block, "rejecting proof request: all valid enclaves already proving");
+            return Err(NitroEnclavePoolError::Busy);
+        };
+        self.prove_with_reservation(request, reservation).await
+    }
+
+    /// Attempts to reserve one valid, locally available enclave slot.
+    ///
+    /// Returns `Ok(None)` when every enclave is already holding a permit or when none of the
+    /// currently valid enclaves has a free slot. The returned [`EnclaveReservation`] holds the
+    /// slot's concurrency permit until passed to [`prove_with_reservation`](Self::prove_with_reservation)
+    /// or dropped.
+    pub async fn try_reserve_enclave(
+        &self,
+    ) -> Result<Option<EnclaveReservation>, RegistrationError> {
+        let local: Vec<usize> = (0..self.enclaves.len())
+            .filter(|&index| self.enclaves[index].prove_permit.available_permits() > 0)
+            .collect();
+        if local.is_empty() {
+            return Ok(None);
+        }
+        let all_local = local.len() == self.enclaves.len();
+        self.try_reserve_from_indices(&local, all_local).await
+    }
+
+    /// Proves one request using a pre-acquired [`EnclaveReservation`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `reservation` was not acquired from this pool.
+    pub async fn prove_with_reservation(
+        &self,
+        request: ProofRequest,
+        reservation: EnclaveReservation,
+    ) -> Result<ProofResult, NitroEnclavePoolError> {
+        assert!(
+            reservation.index < self.enclaves.len()
+                && Arc::ptr_eq(
+                    reservation.permit.semaphore(),
+                    &self.enclaves[reservation.index].prove_permit,
+                ),
+            "enclave reservation must belong to this pool"
+        );
+        let enclave = &self.enclaves[reservation.index];
+        let _permit = reservation.permit;
         self.runner
             .prove_block_with(
                 request,
@@ -157,34 +223,78 @@ impl NitroEnclavePool {
             .map_err(NitroEnclavePoolError::Prover)
     }
 
-    async fn acquire_enclave(
+    async fn try_reserve_from_indices(
         &self,
-        l2_block: u64,
-    ) -> Result<(&EnclaveSlot, OwnedSemaphorePermit), NitroEnclavePoolError> {
-        let candidate_indices: Vec<usize> = match &self.checker {
-            Some(checker) => checker
-                .select_all_valid_enclaves()
-                .await
-                .map_err(NitroEnclavePoolError::Registration)?
-                .into_iter()
-                .map(|v| v.index)
-                .collect(),
-            // Constructor guarantees at least one enclave.
-            None => (0..self.enclaves.len()).collect(),
-        };
-
-        candidate_indices
-            .iter()
-            .find_map(|&i| {
-                Arc::clone(&self.enclaves[i].prove_permit)
+        indices: &[usize],
+        all_local: bool,
+    ) -> Result<Option<EnclaveReservation>, RegistrationError> {
+        let Some(checker) = &self.checker else {
+            return Ok(indices.iter().find_map(|&index| {
+                Arc::clone(&self.enclaves[index].prove_permit)
                     .try_acquire_owned()
                     .ok()
-                    .map(|permit| (&self.enclaves[i], permit))
-            })
-            .ok_or_else(|| {
-                warn!(l2_block, "rejecting proof request: all valid enclaves already proving");
-                NitroEnclavePoolError::Busy
-            })
+                    .map(|permit| EnclaveReservation { index, permit })
+            }));
+        };
+
+        let mut discovered = Vec::new();
+        let mut first_rpc_error = None;
+        let mut skipped_unavailable = false;
+
+        for &index in indices {
+            if self.enclaves[index].prove_permit.available_permits() == 0 {
+                skipped_unavailable = true;
+                continue;
+            }
+            // Validate before acquiring the permit so a slow L1 RPC never hides an idle slot from
+            // another caller.
+            match checker.validate_enclave(index).await {
+                Ok(_) => {
+                    if let Ok(permit) =
+                        Arc::clone(&self.enclaves[index].prove_permit).try_acquire_owned()
+                    {
+                        return Ok(Some(EnclaveReservation { index, permit }));
+                    }
+                    skipped_unavailable = true;
+                }
+                Err(RegistrationError::NotValid { signer }) => {
+                    warn!(signer = %signer, index, "signer not valid in TEEProverRegistry");
+                    discovered.push(signer);
+                }
+                Err(RegistrationError::Setup(error)) => {
+                    warn!(error = %error, index, "skipping enclave client: key fetch failed");
+                }
+                Err(error) => {
+                    if let RegistrationError::Rpc { signer, .. } = &error {
+                        discovered.push(*signer);
+                    }
+                    warn!(
+                        error = %error,
+                        index,
+                        "L1 RPC failed during validity check, skipping enclave"
+                    );
+                    first_rpc_error.get_or_insert(error);
+                }
+            }
+        }
+
+        first_rpc_error.map_or_else(
+            || {
+                if all_local && !skipped_unavailable {
+                    Err(RegistrationError::NoValidSigner { signers: discovered })
+                } else {
+                    Ok(None)
+                }
+            },
+            Err,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acquire_enclave_permit_for_test(&self, index: usize) -> OwnedSemaphorePermit {
+        Arc::clone(&self.enclaves[index].prove_permit)
+            .try_acquire_owned()
+            .expect("enclave permit should be available")
     }
 
     fn validate_registration_checker(
@@ -255,9 +365,12 @@ impl NitroEnclavePoolError {
 #[cfg(test)]
 mod tests {
 
+    use std::sync::atomic::Ordering;
+
     use alloy_genesis::ChainConfig;
     use base_common_genesis::RollupConfig;
     use base_proof_tee_nitro_enclave::Server as EnclaveServer;
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::test_utils::MockRegistry;
@@ -281,6 +394,15 @@ mod tests {
         NitroEnclavePool::new(test_prover_config(), enclave_client)
     }
 
+    fn multi_pool(count: usize) -> NitroEnclavePool {
+        let clients = (0..count)
+            .map(|_| {
+                Arc::new(EnclaveClient::in_process(Arc::new(EnclaveServer::new_local().unwrap())))
+            })
+            .collect();
+        NitroEnclavePool::new_multi(test_prover_config(), clients)
+    }
+
     async fn signer_for(enclave_client: &EnclaveClient) -> alloy_primitives::Address {
         enclave_client.signer_address().await.unwrap()
     }
@@ -293,11 +415,13 @@ mod tests {
             .try_acquire_owned()
             .expect("permit should be available before first acquire");
 
+        assert!(pool.try_reserve_enclave().await.unwrap().is_none());
         let err = pool.prove(ProofRequest::for_tests(600, 30)).await.unwrap_err();
         assert!(matches!(err, NitroEnclavePoolError::Busy));
         assert!(err.is_busy());
 
         drop(permit);
+        assert!(pool.try_reserve_enclave().await.unwrap().is_some());
         assert_eq!(pool.enclaves[0].prove_permit.available_permits(), 1);
     }
 
@@ -305,10 +429,11 @@ mod tests {
     async fn prove_permit_is_released_when_handle_dropped() {
         let pool = test_pool();
 
-        let (_enclave, permit) = pool.acquire_enclave(0).await.unwrap();
+        let reservation = pool.try_reserve_enclave().await.unwrap().unwrap();
+        assert_eq!(reservation.enclave_index(), 0);
         assert_eq!(pool.enclaves[0].prove_permit.available_permits(), 0);
 
-        drop(permit);
+        drop(reservation);
         assert_eq!(
             pool.enclaves[0].prove_permit.available_permits(),
             MAX_CONCURRENT_PROOF_REQUESTS_PER_ENCLAVE,
@@ -318,18 +443,13 @@ mod tests {
 
     #[tokio::test]
     async fn prove_permit_is_per_enclave_in_multi_enclave_setup() {
-        let first = Arc::new(EnclaveServer::new_local().unwrap());
-        let second = Arc::new(EnclaveServer::new_local().unwrap());
-        let first_enclave_client = Arc::new(EnclaveClient::in_process(first));
-        let second_enclave_client = Arc::new(EnclaveClient::in_process(second));
-        let pool = NitroEnclavePool::new_multi(
-            test_prover_config(),
-            vec![first_enclave_client, second_enclave_client],
-        );
+        let pool = multi_pool(2);
 
         let _held = Arc::clone(&pool.enclaves[0].prove_permit).try_acquire_owned().unwrap();
 
         assert_eq!(pool.enclaves[1].prove_permit.available_permits(), 1);
+        let reservation = pool.try_reserve_enclave().await.unwrap().unwrap();
+        assert_eq!(reservation.enclave_index(), 1);
     }
 
     #[tokio::test]
@@ -360,33 +480,117 @@ mod tests {
 
         let _held = Arc::clone(&pool.enclaves[0].prove_permit).try_acquire_owned().unwrap();
 
-        let (enclave, _permit) = pool.acquire_enclave(0).await.expect("fall-through to enclave[1]");
-        assert!(
-            Arc::ptr_eq(&enclave.enclave_client, &pool.enclaves[1].enclave_client),
-            "expected enclave[1] selected via fall-through"
-        );
+        let reservation =
+            pool.try_reserve_enclave().await.unwrap().expect("fall-through to enclave[1]");
+        assert_eq!(reservation.enclave_index(), 1);
         assert_eq!(pool.enclaves[1].prove_permit.available_permits(), 0);
     }
 
     #[tokio::test]
     async fn prove_without_registration_checker_falls_through_when_first_is_busy() {
+        let pool = multi_pool(2);
+
+        let _held = Arc::clone(&pool.enclaves[0].prove_permit).try_acquire_owned().unwrap();
+
+        let reservation =
+            pool.try_reserve_enclave().await.unwrap().expect("fall-through to enclave[1]");
+        assert_eq!(reservation.enclave_index(), 1);
+        assert_eq!(pool.enclaves[1].prove_permit.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn try_reserve_enclave_skips_busy_enclave_and_returns_none_when_only_free_enclave_is_invalid()
+     {
         let s1 = Arc::new(EnclaveServer::new_local().unwrap());
         let s2 = Arc::new(EnclaveServer::new_local().unwrap());
         let t1 = Arc::new(EnclaveClient::in_process(s1));
         let t2 = Arc::new(EnclaveClient::in_process(s2));
+
+        let addr1 = signer_for(&t1).await;
+        let addr2 = signer_for(&t2).await;
+        let registry = MockRegistry::default();
+        registry.set_signer_validity(addr1, Ok(true));
+        registry.set_signer_validity(addr2, Ok(false));
+
+        let checker = Arc::new(
+            RegistrationChecker::new(vec![Arc::clone(&t1), Arc::clone(&t2)], registry.clone())
+                .unwrap(),
+        );
         let pool = NitroEnclavePool::new_multi(
             test_prover_config(),
             vec![Arc::clone(&t1), Arc::clone(&t2)],
+        )
+        .with_registration_checker(checker)
+        .unwrap();
+
+        let _busy = pool.acquire_enclave_permit_for_test(0);
+        let calls_before = registry.call_count.load(Ordering::Relaxed);
+        assert!(pool.try_reserve_enclave().await.unwrap().is_none());
+        assert_eq!(registry.call_count.load(Ordering::Relaxed) - calls_before, 1);
+    }
+
+    #[tokio::test]
+    async fn try_reserve_enclave_stops_after_first_valid_enclave() {
+        let s1 = Arc::new(EnclaveServer::new_local().unwrap());
+        let s2 = Arc::new(EnclaveServer::new_local().unwrap());
+        let t1 = Arc::new(EnclaveClient::in_process(s1));
+        let t2 = Arc::new(EnclaveClient::in_process(s2));
+
+        let addr1 = signer_for(&t1).await;
+        let addr2 = signer_for(&t2).await;
+        let registry = MockRegistry::default();
+        registry.set_signer_validity(addr1, Ok(true));
+        registry.set_signer_validity(addr2, Ok(true));
+
+        let checker = Arc::new(
+            RegistrationChecker::new(vec![Arc::clone(&t1), Arc::clone(&t2)], registry.clone())
+                .unwrap(),
+        );
+        let pool = NitroEnclavePool::new_multi(
+            test_prover_config(),
+            vec![Arc::clone(&t1), Arc::clone(&t2)],
+        )
+        .with_registration_checker(checker)
+        .unwrap();
+
+        let calls_before = registry.call_count.load(Ordering::Relaxed);
+        let reservation = pool.try_reserve_enclave().await.unwrap().unwrap();
+        assert_eq!(reservation.enclave_index(), 0);
+        assert_eq!(
+            registry.call_count.load(Ordering::Relaxed) - calls_before,
+            1,
+            "reservation must stop after validating the first available valid enclave"
+        );
+    }
+
+    #[tokio::test]
+    async fn try_reserve_enclave_keeps_permit_free_during_registration_rpc() {
+        let s1 = Arc::new(EnclaveServer::new_local().unwrap());
+        let t1 = Arc::new(EnclaveClient::in_process(s1));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let registry = MockRegistry::new(true);
+        registry.set_validity_gate(Arc::clone(&entered), Arc::clone(&release));
+        let checker = Arc::new(RegistrationChecker::new(vec![Arc::clone(&t1)], registry).unwrap());
+        let pool = Arc::new(
+            NitroEnclavePool::new(test_prover_config(), t1)
+                .with_registration_checker(checker)
+                .unwrap(),
         );
 
-        let _held = Arc::clone(&pool.enclaves[0].prove_permit).try_acquire_owned().unwrap();
+        let reserve_pool = Arc::clone(&pool);
+        let reserve_task = tokio::spawn(async move { reserve_pool.try_reserve_enclave().await });
+        entered.notified().await;
 
-        let (enclave, _permit) = pool.acquire_enclave(0).await.expect("fall-through to enclave[1]");
-        assert!(
-            Arc::ptr_eq(&enclave.enclave_client, &pool.enclaves[1].enclave_client),
-            "expected enclave[1] selected via fall-through without registration checker"
-        );
-        assert_eq!(pool.enclaves[1].prove_permit.available_permits(), 0);
+        // Permit must remain free while the L1 registration check is still in flight.
+        assert_eq!(pool.enclaves[0].prove_permit.available_permits(), 1);
+        let stolen = pool.acquire_enclave_permit_for_test(0);
+        release.notify_one();
+
+        // Once the RPC completes, the slot is already taken so reservation returns None cleanly.
+        assert!(reserve_task.await.unwrap().unwrap().is_none());
+        drop(stolen);
+        assert_eq!(pool.enclaves[0].prove_permit.available_permits(), 1);
     }
 
     #[tokio::test]

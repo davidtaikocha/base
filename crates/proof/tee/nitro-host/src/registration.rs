@@ -239,12 +239,23 @@ impl RegistrationChecker {
     /// proof request is rejected.
     pub async fn require_valid_signer(&self) -> Result<(), RegistrationError> {
         // Constructor guarantees at least one enclave client.
-        let signer = Self::signer_address(&self.enclave_clients[0]).await?;
+        self.validate_enclave(0).await.map(|_| ())
+    }
 
-        match self.is_valid_signer(signer).await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(RegistrationError::NotValid { signer }),
-            Err(e) => Err(e),
+    /// Validates one enclave by index against the onchain `TEEProverRegistry`.
+    ///
+    /// Returns [`RegistrationError::Setup`] if `index` is out of bounds or the enclave's signer
+    /// key could not be fetched or parsed, [`RegistrationError::NotValid`] if the signer is not
+    /// valid onchain, or [`RegistrationError::Rpc`] if the L1 lookup failed or timed out.
+    pub async fn validate_enclave(&self, index: usize) -> Result<ValidSigner, RegistrationError> {
+        let enclave_client = self.enclave_clients.get(index).ok_or_else(|| {
+            RegistrationError::Setup(format!("enclave index {index} out of bounds"))
+        })?;
+        let signer = Self::signer_address(enclave_client).await?;
+        if self.is_valid_signer(signer).await? {
+            Ok(ValidSigner { index, signer })
+        } else {
+            Err(RegistrationError::NotValid { signer })
         }
     }
 
@@ -262,26 +273,22 @@ impl RegistrationChecker {
         let mut discovered = Vec::new();
         let mut first_rpc_error = None;
 
-        for (index, enclave_client) in self.enclave_clients.iter().enumerate() {
-            let signer = match Self::signer_address(enclave_client).await {
-                Ok(s) => s,
-                Err(e) => {
+        for index in 0..self.enclave_clients.len() {
+            match self.validate_enclave(index).await {
+                Ok(valid_signer) => valid.push(valid_signer),
+                Err(RegistrationError::Setup(e)) => {
                     warn!(error = %e, index, "skipping enclave client: key fetch failed");
-                    continue;
                 }
-            };
-
-            discovered.push(signer);
-
-            match self.is_valid_signer(signer).await {
-                Ok(true) => valid.push(ValidSigner { index, signer }),
-                Ok(false) => {
+                Err(RegistrationError::NotValid { signer }) => {
                     warn!(signer = %signer, index, "signer not valid in TEEProverRegistry");
+                    discovered.push(signer);
                 }
                 Err(e) => {
+                    if let RegistrationError::Rpc { signer, .. } = &e {
+                        discovered.push(*signer);
+                    }
                     warn!(
                         error = %e,
-                        signer = %signer,
                         index,
                         "L1 RPC failed during validity check, skipping enclave"
                     );
@@ -698,5 +705,31 @@ mod tests {
             checker.require_valid_signer().await.unwrap_err(),
             RegistrationError::NotValid { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn validate_enclave_queries_only_requested_index_and_maps_outcomes() {
+        let registry = MockRegistry::default();
+        let checker = two_enclave_client_checker(registry.clone());
+        let (addr0, addr1) = two_enclave_client_signers(&checker).await;
+
+        registry.set_signer_validity(addr0, Ok(false));
+        registry.set_signer_validity(addr1, Ok(true));
+
+        let calls_before = registry.call_count.load(Ordering::Relaxed);
+        let valid = checker.validate_enclave(1).await.unwrap();
+        assert_eq!(valid.index, 1);
+        assert_eq!(valid.signer, addr1);
+        assert_eq!(registry.call_count.load(Ordering::Relaxed) - calls_before, 1);
+
+        let err = checker.validate_enclave(0).await.unwrap_err();
+        assert!(matches!(err, RegistrationError::NotValid { signer } if signer == addr0));
+
+        let err = checker.validate_enclave(99).await.unwrap_err();
+        assert!(matches!(err, RegistrationError::Setup(_)));
+
+        registry.set_signer_validity(addr1, Err(MockRegistry::RPC_ERROR));
+        let err = checker.validate_enclave(1).await.unwrap_err();
+        assert!(matches!(err, RegistrationError::Rpc { signer, .. } if signer == addr1));
     }
 }

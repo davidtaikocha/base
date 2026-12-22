@@ -24,7 +24,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::{
-    NitroEnclavePool, NitroEnclavePoolError, ProofSubmitterRequest, ProofSubmitterRequestError,
+    EnclaveReservation, NitroEnclavePool, NitroEnclavePoolError, ProofSubmitterRequest,
+    ProofSubmitterRequestError,
 };
 
 /// How long a Nitro proof submission keeps renewing its claim while delivery retries.
@@ -108,12 +109,20 @@ where
     Client: Clone + ProverWorkerProvider + 'static,
 {
     /// Generate a proof for a claimed worker job and spawn proof submission.
+    pub async fn generate_and_submit(&self, job: ProofJob) -> Result<(), ProofGeneratorError> {
+        self.generate_and_submit_with_reservation(job, None).await
+    }
+
     #[tracing::instrument(
         name = "nitro.generate_and_submit",
         skip_all,
         fields(session_id, worker_id, l2_block)
     )]
-    pub async fn generate_and_submit(&self, job: ProofJob) -> Result<(), ProofGeneratorError> {
+    async fn generate_and_submit_with_reservation(
+        &self,
+        job: ProofJob,
+        reservation: Option<EnclaveReservation>,
+    ) -> Result<(), ProofGeneratorError> {
         let request = ProofGeneratorRequest::try_from(job)?;
         let l2_block = request.proof.claimed_l2_block_number;
         tracing::Span::current()
@@ -138,15 +147,20 @@ where
                 session_id: request.claim.session_id.clone(),
             }),
             generated = self.with_heartbeat_while_generating(&request, &lease, async {
-                let proof = self
-                    .pool
-                    .prove(request.proof.clone())
-                    .instrument(info_span!(
-                        "nitro.prove",
-                        session_id = %request.claim.session_id,
-                        l2_block,
-                    ))
-                    .await?;
+                let proof = async {
+                    match reservation {
+                        Some(reservation) => {
+                            self.pool.prove_with_reservation(request.proof.clone(), reservation).await
+                        }
+                        None => self.pool.prove(request.proof.clone()).await,
+                    }
+                }
+                .instrument(info_span!(
+                    "nitro.prove",
+                    session_id = %request.claim.session_id,
+                    l2_block,
+                ))
+                .await?;
                 let permit = self.tasks.acquire_submission_permit().await;
                 Ok((proof, permit))
             }) => generated,
@@ -377,32 +391,37 @@ where
     Client: Clone + ProverWorkerProvider + 'static,
 {
     type Error = ProofGeneratorError;
+    type ClaimReservation = EnclaveReservation;
 
-    async fn ready_to_claim(&self, _worker_id: &str) -> bool {
-        let Some(checker) = self.pool.registration_checker() else {
-            return true;
-        };
-
-        match checker.select_all_valid_enclaves().await {
-            Ok(valid) => {
+    async fn reserve_claim(&self) -> Option<Self::ClaimReservation> {
+        match self.pool.try_reserve_enclave().await {
+            Ok(Some(reservation)) => {
                 debug!(
-                    valid_signer_count = valid.len(),
-                    "registration gate passed for nitro job claim"
+                    enclave_index = reservation.enclave_index(),
+                    "reserved enclave for nitro job claim"
                 );
-                true
+                Some(reservation)
+            }
+            Ok(None) => {
+                debug!("no enclave currently available; skipping nitro job claim");
+                None
             }
             Err(error) => {
                 warn!(
                     error = %error,
                     "registration gate not ready; skipping nitro job claim"
                 );
-                false
+                None
             }
         }
     }
 
-    async fn handle_claimed_job(&self, job: ProofJob) -> Result<(), Self::Error> {
-        Self::generate_and_submit(self, job).await
+    async fn handle_claimed_job(
+        &self,
+        job: ProofJob,
+        reservation: Self::ClaimReservation,
+    ) -> Result<(), Self::Error> {
+        self.generate_and_submit_with_reservation(job, Some(reservation)).await
     }
 
     fn shutdown(&self) {
@@ -662,7 +681,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ready_to_claim_is_false_when_registration_has_no_valid_signer() {
+    async fn reserve_claim_is_none_when_registration_has_no_valid_signer() {
         let client = MockWorkerClient::new(claimed_tee_job());
         let generator = ProofGenerator::new(
             Arc::new(test_pool_with_registry(MockRegistry::new(false))),
@@ -670,7 +689,7 @@ mod tests {
             ProofGeneratorHeartbeatConfig::default(),
         );
 
-        assert!(!generator.ready_to_claim(TEST_WORKER_ID).await);
+        assert!(generator.reserve_claim().await.is_none());
     }
 
     #[tokio::test]
@@ -858,5 +877,87 @@ mod tests {
         assert_eq!(client.abandons().len(), 1);
         assert!(client.heartbeats().is_empty());
         assert_eq!(client.submission_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn reserve_claim_returns_none_when_all_enclaves_are_busy() {
+        let pool = Arc::new(test_pool());
+        let client = MockWorkerClient::new(claimed_tee_job());
+        let generator = ProofGenerator::new(
+            Arc::clone(&pool),
+            ProofSubmitter::new(client),
+            ProofGeneratorHeartbeatConfig::default(),
+        );
+        let first = generator.reserve_claim().await;
+        assert!(first.is_some());
+        assert!(generator.reserve_claim().await.is_none());
+        drop(first);
+        assert!(generator.reserve_claim().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn back_to_back_claim_once_does_not_overclaim_when_only_one_enclave_is_free() {
+        let clients = (0..2)
+            .map(|_| {
+                Arc::new(EnclaveClient::in_process(Arc::new(EnclaveServer::new_local().unwrap())))
+            })
+            .collect();
+        let pool = Arc::new(NitroEnclavePool::new_multi(test_prover_config(), clients));
+        let _busy = pool.acquire_enclave_permit_for_test(0);
+
+        let submit_client = MockWorkerClient::new(claimed_tee_job());
+        let generator = Arc::new(ProofGenerator::new(
+            Arc::clone(&pool),
+            ProofSubmitter::new(submit_client),
+            ProofGeneratorHeartbeatConfig::default(),
+        ));
+        let discovery_client = base_proof_worker::test_utils::MockDiscoveryClient::new(
+            Some(claimed_tee_job()),
+            vec![],
+        );
+        let discovery = base_proof_worker::JobDiscovery::new(
+            discovery_client.clone(),
+            generator,
+            base_proof_worker::JobDiscoveryConfig::tee(TEST_WORKER_ID, vec![TeeKind::AwsNitro])
+                .with_max_concurrent_jobs(2),
+        );
+
+        let first = discovery.claim_once().await.expect("first claim should succeed");
+        let base_proof_worker::JobDiscoveryPollOutcome::Claimed { task } = first else {
+            panic!("expected first claim to succeed for the one ready enclave");
+        };
+
+        // Even before the spawned task polls, the second claim must see no remaining enclave capacity.
+        let second = discovery.claim_once().await.expect("second claim should succeed");
+        assert!(matches!(second, base_proof_worker::JobDiscoveryPollOutcome::Empty));
+        assert_eq!(discovery_client.get_next_requests().len(), 1);
+        drop(task);
+    }
+
+    #[tokio::test]
+    async fn handle_claimed_job_reuses_reservation_without_second_registration_check() {
+        let registry = MockRegistry::new(true);
+        let pool = Arc::new(test_pool_with_registry(registry.clone()));
+        let client = MockWorkerClient::new(claimed_tee_job());
+        let generator = ProofGenerator::new(
+            pool,
+            ProofSubmitter::new(client.clone()),
+            ProofGeneratorHeartbeatConfig::default(),
+        );
+
+        let reservation =
+            generator.reserve_claim().await.expect("valid enclave should be reserved");
+        let calls_after_reserve = registry.call_count.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(calls_after_reserve, 1);
+
+        // Witness build fails immediately against the unreachable test RPC.
+        let err = generator.handle_claimed_job(claimed_tee_job(), reservation).await.unwrap_err();
+        assert!(matches!(err, ProofGeneratorError::Generate { .. }));
+        assert_eq!(
+            registry.call_count.load(std::sync::atomic::Ordering::Relaxed),
+            calls_after_reserve,
+            "handle_claimed_job must reuse the claim reservation instead of re-checking registration"
+        );
+        assert_eq!(client.abandons().len(), 1);
     }
 }
