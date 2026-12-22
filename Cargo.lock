@@ -5911,10 +5911,11 @@ dependencies = [
 name = "base-prover-service"
 version = "0.0.0"
 dependencies = [
- "anyhow",
+ "base-health",
  "base-prover-service-db",
  "base-prover-service-protocol",
  "chrono",
+ "eyre",
  "jsonrpsee",
  "metrics",
  "metrics-util",
@@ -5922,6 +5923,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
@@ -5936,9 +5938,8 @@ dependencies = [
  "base-prover-service-protocol",
  "clap",
  "eyre",
- "jsonrpsee",
  "serde",
- "tokio",
+ "tokio-util",
  "tracing",
 ]
 
