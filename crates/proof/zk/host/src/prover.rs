@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use base_prover_service_protocol::{
-    ProofJob, ProofResult, SessionType, SnarkPlonkProofRequest, ZkBackend, ZkProofRequest,
+    ProofJob, ProofResult, SnarkPlonkProofRequest, ZkBackend, ZkProofRequest,
 };
 use chrono::{DateTime, Utc};
 use thiserror::Error;
@@ -38,6 +38,37 @@ impl ZkProofRequestKind {
         match self {
             Self::Compressed(request) => request.zk_backend,
             Self::SnarkPlonk(request) => request.proof.zk_backend,
+        }
+    }
+}
+
+/// Completed backend session(s) to download and verify for a claimed ZK proof job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZkDownloadRequest {
+    /// Download and verify a compressed (STARK) range proof.
+    Compressed {
+        /// Requested range proof parameters.
+        request: ZkProofRequest,
+        /// Completed range backend session identifier.
+        backend_session_id: String,
+    },
+    /// Download and verify a PLONK aggregation (SNARK) proof.
+    SnarkPlonk {
+        /// Requested SNARK proof parameters.
+        request: SnarkPlonkProofRequest,
+        /// Completed SNARK backend session identifier.
+        backend_session_id: String,
+        /// Completed range backend session identifier aggregated into this SNARK.
+        range_backend_session_id: String,
+    },
+}
+
+impl ZkDownloadRequest {
+    /// Returns the completed backend session identifier whose proof artifact is downloaded.
+    pub fn backend_session_id(&self) -> &str {
+        match self {
+            Self::Compressed { backend_session_id, .. }
+            | Self::SnarkPlonk { backend_session_id, .. } => backend_session_id,
         }
     }
 }
@@ -108,6 +139,18 @@ pub enum ZkProverError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    /// The downloaded proof of a completed backend session failed pre-submission verification.
+    ///
+    /// Reclaims of the same job attempt reuse the completed session, so only a new job attempt
+    /// produces fresh proving work.
+    #[error("backend session {backend_session_id} proof verification failed: {source}")]
+    Verification {
+        /// Backend proving session identifier.
+        backend_session_id: String,
+        /// Underlying verification error.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// The proving backend selected by the request is not configured on this host.
     #[error("zk backend {backend} is not configured on this host")]
     UnsupportedBackend {
@@ -164,13 +207,10 @@ pub trait ZkProver: Send + Sync + std::fmt::Debug {
         Err(ZkProverError::Unimplemented)
     }
 
-    /// Download the completed proof for a backend session.
+    /// Download and verify the completed proof for a backend session against its request.
     ///
     /// Implementations should report a failed artifact fetch as
-    /// [`ZkProverError::BackendDownloadFailed`].
-    async fn download(
-        &self,
-        session_type: SessionType,
-        backend_session_id: &str,
-    ) -> Result<ProofResult, ZkProverError>;
+    /// [`ZkProverError::BackendDownloadFailed`] and a proof that fails verification as
+    /// [`ZkProverError::Verification`].
+    async fn download(&self, request: &ZkDownloadRequest) -> Result<ProofResult, ZkProverError>;
 }

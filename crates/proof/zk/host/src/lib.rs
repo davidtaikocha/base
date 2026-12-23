@@ -3,7 +3,9 @@
 pub use base_prover_service_protocol::{ZkBackend, ZkVm};
 
 mod prover;
-pub use prover::{ProofJobAttempt, ZkProofRequestKind, ZkProver, ZkProverError, ZkSessionState};
+pub use prover::{
+    ProofJobAttempt, ZkDownloadRequest, ZkProofRequestKind, ZkProver, ZkProverError, ZkSessionState,
+};
 
 mod session_handle;
 pub use session_handle::ProofSessionHandle;

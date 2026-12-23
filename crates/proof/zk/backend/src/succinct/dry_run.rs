@@ -6,7 +6,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use base_proof_zk_host::{ProofJobAttempt, ZkProver, ZkProverError, ZkSessionState};
+use base_proof_zk_host::{
+    ProofJobAttempt, ZkDownloadRequest, ZkProver, ZkProverError, ZkSessionState,
+};
 use base_prover_service_protocol::{
     ExecutionStats, ProofResult, SessionType, SnarkPlonkProofRequest, SnarkPlonkProofResult,
     ZkProofRequest, ZkProofResult, ZkVm,
@@ -20,8 +22,8 @@ use tracing::{info, warn};
 
 use super::utils::get_range_elf_embedded;
 use crate::succinct::{
-    OpSuccinctWitnessProvider, SuccinctRpcConfig, SuccinctZkProverBuildError,
-    SuccinctZkProverBuilder,
+    OpSuccinctWitnessProvider, ProofVerificationError, SuccinctRpcConfig,
+    SuccinctZkProverBuildError, SuccinctZkProverBuilder,
 };
 
 macro_rules! backend_error {
@@ -222,6 +224,39 @@ impl DryRunZkProver {
 
         Ok(backend_session_id)
     }
+
+    /// Removes the stored dry-run result for `request` and checks that its proof stage matches.
+    pub fn take_result_for_request(
+        completed_results: &Mutex<HashMap<String, ProofResult>>,
+        request: &ZkDownloadRequest,
+    ) -> Result<ProofResult, ZkProverError> {
+        let backend_session_id = request.backend_session_id();
+        let result = completed_results
+            .lock()
+            .map_err(|e| backend_error!("dry-run result store lock poisoned: {e}"))?
+            .remove(backend_session_id)
+            .ok_or_else(|| ZkProverError::BackendSessionNotFound {
+                backend_session_id: backend_session_id.to_owned(),
+            })?;
+        match (request, &result) {
+            (ZkDownloadRequest::Compressed { .. }, ProofResult::Compressed(_))
+            | (ZkDownloadRequest::SnarkPlonk { .. }, ProofResult::SnarkPlonk(_)) => Ok(result),
+            _ => Err(ZkProverError::Verification {
+                backend_session_id: backend_session_id.to_owned(),
+                source: Box::new(ProofVerificationError::WrongProofStage {
+                    expected: match request {
+                        ZkDownloadRequest::Compressed { .. } => "Compressed",
+                        ZkDownloadRequest::SnarkPlonk { .. } => "Plonk",
+                    },
+                    actual: match result {
+                        ProofResult::Compressed(_) => "Compressed",
+                        ProofResult::SnarkPlonk(_) => "Plonk",
+                        ProofResult::Tee(_) => "Tee",
+                    },
+                }),
+            }),
+        }
+    }
 }
 
 /// Dry-run submission is synchronous: `submit` runs local SP1 execution before returning a
@@ -269,26 +304,21 @@ impl ZkProver for DryRunZkProver {
         if contains_result { Ok(ZkSessionState::Completed) } else { Ok(ZkSessionState::NotFound) }
     }
 
-    async fn download(
-        &self,
-        _session_type: SessionType,
-        backend_session_id: &str,
-    ) -> Result<ProofResult, ZkProverError> {
-        self.completed_results
-            .lock()
-            .map_err(|e| backend_error!("dry-run result store lock poisoned: {e}"))?
-            .remove(backend_session_id)
-            .ok_or_else(|| ZkProverError::BackendSessionNotFound {
-                backend_session_id: backend_session_id.to_owned(),
-            })
+    async fn download(&self, request: &ZkDownloadRequest) -> Result<ProofResult, ZkProverError> {
+        Self::take_result_for_request(&self.completed_results, request)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Mutex};
+    use std::{collections::HashMap, num::NonZeroU64, sync::Mutex};
 
-    use base_prover_service_protocol::{ProofResult, SnarkPlonkProofResult, ZkProofResult, ZkVm};
+    use alloy_primitives::Address;
+    use base_proof_zk_host::{ZkDownloadRequest, ZkProverError};
+    use base_prover_service_protocol::{
+        ProofResult, SnarkPlonkProofRequest, SnarkPlonkProofResult, ZkBackend, ZkProofRequest,
+        ZkProofResult, ZkVm,
+    };
     use sp1_sdk::ExecutionReport;
 
     use super::{DRY_RUN_SNARK_PREFIX, DRY_RUN_STARK_PREFIX, DryRunZkProver};
@@ -348,5 +378,36 @@ mod tests {
             .expect_err("a panicking range program must not report success");
 
         assert!(format!("{err:?}").contains("non-zero exit code 1"), "unexpected error: {err:?}");
+    }
+
+    #[test]
+    fn take_result_for_request_rejects_mismatched_proof_stage() {
+        let key = stark_key("session-1");
+        let store =
+            Mutex::new(HashMap::from([(key.clone(), ProofResult::Compressed(empty_proof()))]));
+        let snark_request = ZkDownloadRequest::SnarkPlonk {
+            request: SnarkPlonkProofRequest {
+                proof: ZkProofRequest {
+                    start_block_number: 10,
+                    number_of_blocks_to_prove: 10,
+                    sequence_window: None,
+                    l1_head: None,
+                    schedule_l2_block_number: None,
+                    intermediate_block_interval: NonZeroU64::new(5).unwrap(),
+                    zk_vm: ZkVm::Sp1,
+                    zk_backend: ZkBackend::DryRun,
+                },
+                prover_address: Address::repeat_byte(0x11),
+            },
+            backend_session_id: key.clone(),
+            range_backend_session_id: key.clone(),
+        };
+
+        let err = DryRunZkProver::take_result_for_request(&store, &snark_request)
+            .expect_err("compressed result must be rejected for snark request");
+        assert!(matches!(
+            err,
+            ZkProverError::Verification { ref backend_session_id, .. } if backend_session_id == &key
+        ));
     }
 }

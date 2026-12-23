@@ -9,11 +9,10 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use alloy_primitives::B256;
 use async_trait::async_trait;
-use base_proof_zk_host::{ProofJobAttempt, ZkProver, ZkProverError, ZkSessionState};
-use base_prover_service_protocol::{
-    ProofResult, SessionType, SnarkPlonkProofRequest, SnarkPlonkProofResult, ZkProofRequest,
-    ZkProofResult, ZkVm,
+use base_proof_zk_host::{
+    ProofJobAttempt, ZkDownloadRequest, ZkProver, ZkProverError, ZkSessionState,
 };
+use base_prover_service_protocol::{ProofResult, SnarkPlonkProofRequest, ZkProofRequest};
 use sp1_sdk::{
     HashableKey, NetworkProver, ProveRequest, Prover, ProverClient, ProvingKey,
     SP1ProofWithPublicValues, SP1ProvingKey,
@@ -30,8 +29,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 use crate::succinct::{
-    OpSuccinctWitnessProvider, SuccinctRpcConfig, SuccinctZkProverBuildError,
-    SuccinctZkProverBuilder,
+    OpSuccinctWitnessProvider, SuccinctProofVerifier, SuccinctRpcConfig, SuccinctVerificationKeys,
+    SuccinctZkProverBuildError, SuccinctZkProverBuilder,
 };
 
 macro_rules! backend_error {
@@ -85,6 +84,8 @@ pub struct NetworkZkProverConfig {
     pub range_pk: Arc<SP1ProvingKey>,
     /// Aggregation program proving key.
     pub aggregation_pk: Arc<SP1ProvingKey>,
+    /// Committed `PerChainConfig` hash expected in range proof `rollupConfigHash` journals.
+    pub committed_rollup_config_hash: B256,
     /// Proof timeout.
     pub timeout: Duration,
     /// Cycle limit for range proof requests.
@@ -105,6 +106,7 @@ impl fmt::Debug for NetworkZkProverConfig {
         f.debug_struct("NetworkZkProverConfig")
             .field("range_pk", &range_pk)
             .field("aggregation_pk", &aggregation_pk)
+            .field("committed_rollup_config_hash", &self.committed_rollup_config_hash)
             .field("timeout", &self.timeout)
             .field("range_cycle_limit", &self.range_cycle_limit)
             .field("range_gas_limit", &self.range_gas_limit)
@@ -182,6 +184,13 @@ impl NetworkZkProver {
                 provider
             }
         };
+        let committed_rollup_config_hash =
+            provider.committed_rollup_config_hash().map_err(|error| {
+                SuccinctZkProverBuildError::operation(
+                    "failed to compute committed rollup config hash",
+                    error,
+                )
+            })?;
 
         // This worker always submits public SP1 Network auction requests; reserved and hosted
         // capacity are intentionally not exposed as deployment knobs.
@@ -219,6 +228,7 @@ impl NetworkZkProver {
             network_prover,
             range_pk: range_pk.into(),
             aggregation_pk: aggregation_pk.into(),
+            committed_rollup_config_hash,
             timeout,
             range_cycle_limit,
             range_gas_limit,
@@ -370,23 +380,24 @@ impl NetworkZkProver {
              recorded will orphan this request and re-submit on resume"
         );
 
-        let (state, range_proof) = self.get_network_proof_status(range_backend_session_id).await?;
-        if state != ZkSessionState::Completed {
-            return Err(backend_error!(
-                "network range proof {range_backend_session_id} is not completed"
-            ));
-        }
-        let range_proof = range_proof.ok_or_else(|| {
-            backend_error!(
-                "network range proof {range_backend_session_id} completed without a proof"
-            )
-        })?;
+        let range_proof = self.download_completed_proof(range_backend_session_id).await?;
+
+        let range_vk = Arc::new(self.config.range_pk.verifying_key().clone());
+        let (range_proof, boot_info) = SuccinctProofVerifier::verify_compressed_async(
+            range_proof,
+            Arc::clone(&range_vk),
+            request.proof.clone(),
+            self.config.committed_rollup_config_hash,
+            range_backend_session_id,
+        )
+        .await?;
 
         let stdin = self
             .provider
             .generate_aggregation_witness(
-                range_proof,
-                self.config.range_pk.verifying_key(),
+                range_proof.proof,
+                boot_info,
+                range_vk.as_ref(),
                 request.prover_address,
             )
             .await
@@ -423,6 +434,35 @@ impl NetworkZkProver {
         );
 
         Ok(proof_id.to_string())
+    }
+
+    /// Downloads the proof payload for a completed SP1 Network proof session.
+    pub async fn download_completed_proof(
+        &self,
+        backend_session_id: &str,
+    ) -> Result<SP1ProofWithPublicValues, ZkProverError> {
+        let (state, proof) = self.get_network_proof_status(backend_session_id).await?;
+        match state {
+            ZkSessionState::Completed => {
+                proof.ok_or_else(|| ZkProverError::BackendDownloadFailed {
+                    backend_session_id: backend_session_id.to_owned(),
+                    source: format!(
+                        "network proof {backend_session_id} is fulfilled but no proof was returned"
+                    )
+                    .into(),
+                })
+            }
+            ZkSessionState::Running => {
+                Err(backend_error!("network proof {backend_session_id} is not fulfilled yet"))
+            }
+            ZkSessionState::Failed(reason) => Err(ZkProverError::BackendSessionFailed {
+                backend_session_id: backend_session_id.to_owned(),
+                reason,
+            }),
+            ZkSessionState::NotFound => Err(ZkProverError::BackendSessionNotFound {
+                backend_session_id: backend_session_id.to_owned(),
+            }),
+        }
     }
 }
 
@@ -463,35 +503,42 @@ impl ZkProver for NetworkZkProver {
             .map_err(|e| backend_error!("failed to cancel network proof request: {e}"))
     }
 
-    async fn download(
-        &self,
-        session_type: SessionType,
-        backend_session_id: &str,
-    ) -> Result<ProofResult, ZkProverError> {
-        let (state, proof) = self.get_network_proof_status(backend_session_id).await?;
-        let proof = match state {
-            ZkSessionState::Completed => proof.ok_or_else(|| {
-                backend_error!(
-                    "network proof {backend_session_id} is fulfilled but no proof was returned"
+    async fn download(&self, request: &ZkDownloadRequest) -> Result<ProofResult, ZkProverError> {
+        let backend_session_id = request.backend_session_id();
+        let proof = self.download_completed_proof(backend_session_id).await?;
+        match request {
+            ZkDownloadRequest::Compressed { request: zk_request, backend_session_id } => {
+                SuccinctProofVerifier::verify_and_encode_compressed(
+                    proof,
+                    Arc::new(self.config.range_pk.verifying_key().clone()),
+                    zk_request.clone(),
+                    self.config.committed_rollup_config_hash,
+                    backend_session_id,
                 )
-            })?,
-            ZkSessionState::Running => {
-                return Err(backend_error!(
-                    "network proof {backend_session_id} is not fulfilled yet"
-                ));
+                .await
             }
-            ZkSessionState::Failed(reason) => return Err(backend_error!("{reason}")),
-            ZkSessionState::NotFound => {
-                return Err(backend_error!("network proof {backend_session_id} was not found"));
+            ZkDownloadRequest::SnarkPlonk {
+                request: snark_request,
+                backend_session_id,
+                range_backend_session_id,
+            } => {
+                let range_proof = self.download_completed_proof(range_backend_session_id).await?;
+                SuccinctProofVerifier::verify_and_encode_plonk(
+                    proof,
+                    range_proof,
+                    snark_request.clone(),
+                    SuccinctVerificationKeys {
+                        range_vk: Arc::new(self.config.range_pk.verifying_key().clone()),
+                        aggregation_vk: Arc::new(
+                            self.config.aggregation_pk.verifying_key().clone(),
+                        ),
+                        committed_rollup_config_hash: self.config.committed_rollup_config_hash,
+                    },
+                    backend_session_id,
+                    range_backend_session_id,
+                )
+                .await
             }
-        };
-        let proof = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
-            .map_err(|e| backend_error!("failed to serialize proof: {e}"))?;
-
-        let proof = ZkProofResult { zk_vm: ZkVm::Sp1, proof: proof.into(), execution_stats: None };
-        match session_type {
-            SessionType::Snark => Ok(ProofResult::SnarkPlonk(SnarkPlonkProofResult { proof })),
-            SessionType::Stark => Ok(ProofResult::Compressed(proof)),
         }
     }
 }

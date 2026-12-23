@@ -11,11 +11,10 @@ use std::{
 
 use alloy_primitives::{B256, hex, keccak256};
 use async_trait::async_trait;
-use base_proof_zk_host::{ProofJobAttempt, ZkProver, ZkProverError, ZkSessionState};
-use base_prover_service_protocol::{
-    ProofResult, SessionType, SnarkPlonkProofRequest, SnarkPlonkProofResult, ZkProofRequest,
-    ZkProofResult, ZkVm,
+use base_proof_zk_host::{
+    ProofJobAttempt, ZkDownloadRequest, ZkProver, ZkProverError, ZkSessionState,
 };
+use base_prover_service_protocol::{ProofResult, SnarkPlonkProofRequest, ZkProofRequest};
 use serde::{Deserialize, Serialize};
 use sp1_cluster_common::{
     client::ClusterServiceClient,
@@ -34,8 +33,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::succinct::{
-    OpSuccinctWitnessProvider, SuccinctRpcConfig, SuccinctZkProverBuildError,
-    SuccinctZkProverBuilder,
+    OpSuccinctWitnessProvider, SuccinctProofVerifier, SuccinctRpcConfig, SuccinctVerificationKeys,
+    SuccinctZkProverBuildError, SuccinctZkProverBuilder,
 };
 
 macro_rules! backend_error {
@@ -74,12 +73,15 @@ pub struct ClusterZkProverConfig {
     pub cluster: Arc<ClusterProofConfig>,
     /// Range program verification key used by the aggregation program.
     pub range_vk: Arc<SP1VerifyingKey>,
-    /// Aggregation program verifying key hash, as returned by [`HashableKey::bytes32_raw`].
-    pub aggregation_vk: [u8; 32],
+    /// Aggregation program verification key used to verify downloaded PLONK proofs and fingerprint
+    /// cluster aggregation proof ids.
+    pub aggregation_vk: Arc<SP1VerifyingKey>,
     /// Hash of the rollup config the witness provider serves to the range program, from
     /// [`OpSuccinctWitnessProvider::rollup_config_hash`]. It covers the upgrade activation
     /// timestamps, which the committed `rollupConfigHash` leaves out.
     pub rollup_config_hash: B256,
+    /// Committed `PerChainConfig` hash expected in range proof `rollupConfigHash` journals.
+    pub committed_rollup_config_hash: B256,
     /// Proof timeout.
     pub timeout: Duration,
     /// Cycle limit for range proof requests.
@@ -96,8 +98,9 @@ impl std::fmt::Debug for ClusterZkProverConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClusterZkProverConfig")
             .field("range_vk", &self.range_vk.bytes32())
-            .field("aggregation_vk", &hex::encode_prefixed(self.aggregation_vk))
+            .field("aggregation_vk", &self.aggregation_vk.bytes32())
             .field("rollup_config_hash", &self.rollup_config_hash)
+            .field("committed_rollup_config_hash", &self.committed_rollup_config_hash)
             .field("timeout", &self.timeout)
             .field("range_cycle_limit", &self.range_cycle_limit)
             .field("range_gas_limit", &self.range_gas_limit)
@@ -239,6 +242,13 @@ impl ClusterZkProver {
         let rollup_config_hash = provider.rollup_config_hash().map_err(|error| {
             SuccinctZkProverBuildError::operation("failed to hash rollup config", error)
         })?;
+        let committed_rollup_config_hash =
+            provider.committed_rollup_config_hash().map_err(|error| {
+                SuccinctZkProverBuildError::operation(
+                    "failed to compute committed rollup config hash",
+                    error,
+                )
+            })?;
         let Some((artifact_store, artifact_store_config)) =
             Self::s3_artifact_store(s3_bucket, s3_region, cancel).await?
         else {
@@ -270,8 +280,9 @@ impl ClusterZkProver {
                 service_client,
             }),
             range_vk: range_vk.into(),
-            aggregation_vk: aggregation_vk.bytes32_raw(),
+            aggregation_vk: aggregation_vk.into(),
             rollup_config_hash,
+            committed_rollup_config_hash,
             timeout,
             range_cycle_limit,
             range_gas_limit,
@@ -905,7 +916,7 @@ impl ClusterZkProver {
             &range_session,
             self.provider.default_sequence_window(),
             self.config.range_vk.bytes32_raw(),
-            self.config.aggregation_vk,
+            self.config.aggregation_vk.bytes32_raw(),
             self.config.rollup_config_hash,
         );
         let base_proof_id = Self::aggregation_base_proof_id(request_session_id, &fingerprint);
@@ -919,10 +930,19 @@ impl ClusterZkProver {
         }
 
         let range_proof = self.download_cluster_proof(&range_session).await?;
+        let (range_proof, boot_info) = SuccinctProofVerifier::verify_compressed_async(
+            range_proof,
+            Arc::clone(&self.config.range_vk),
+            request.proof.clone(),
+            self.config.committed_rollup_config_hash,
+            range_backend_session_id,
+        )
+        .await?;
         let stdin = self
             .provider
             .generate_aggregation_witness(
-                range_proof,
+                range_proof.proof,
+                boot_info,
                 self.config.range_vk.as_ref(),
                 request.prover_address,
             )
@@ -1057,11 +1077,8 @@ impl ZkProver for ClusterZkProver {
         .await
     }
 
-    async fn download(
-        &self,
-        session_type: SessionType,
-        backend_session_id: &str,
-    ) -> Result<ProofResult, ZkProverError> {
+    async fn download(&self, request: &ZkDownloadRequest) -> Result<ProofResult, ZkProverError> {
+        let backend_session_id = request.backend_session_id();
         let session = ClusterSessionId::parse(backend_session_id)?;
         let req = self
             .get_cluster_request(&session.proof_id)
@@ -1077,13 +1094,38 @@ impl ZkProver for ClusterZkProver {
         }
 
         let proof = self.download_cluster_proof(&session).await?;
-        let proof = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
-            .map_err(|e| backend_error!("failed to serialize proof: {e}"))?;
-
-        let proof = ZkProofResult { zk_vm: ZkVm::Sp1, proof: proof.into(), execution_stats: None };
-        match session_type {
-            SessionType::Snark => Ok(ProofResult::SnarkPlonk(SnarkPlonkProofResult { proof })),
-            SessionType::Stark => Ok(ProofResult::Compressed(proof)),
+        match request {
+            ZkDownloadRequest::Compressed { request: zk_request, backend_session_id } => {
+                SuccinctProofVerifier::verify_and_encode_compressed(
+                    proof,
+                    Arc::clone(&self.config.range_vk),
+                    zk_request.clone(),
+                    self.config.committed_rollup_config_hash,
+                    backend_session_id,
+                )
+                .await
+            }
+            ZkDownloadRequest::SnarkPlonk {
+                request: snark_request,
+                backend_session_id,
+                range_backend_session_id,
+            } => {
+                let range_session = ClusterSessionId::parse(range_backend_session_id)?;
+                let range_proof = self.download_cluster_proof(&range_session).await?;
+                SuccinctProofVerifier::verify_and_encode_plonk(
+                    proof,
+                    range_proof,
+                    snark_request.clone(),
+                    SuccinctVerificationKeys {
+                        range_vk: Arc::clone(&self.config.range_vk),
+                        aggregation_vk: Arc::clone(&self.config.aggregation_vk),
+                        committed_rollup_config_hash: self.config.committed_rollup_config_hash,
+                    },
+                    backend_session_id,
+                    range_backend_session_id,
+                )
+                .await
+            }
         }
     }
 }
@@ -1098,16 +1140,19 @@ mod tests {
     //! [`RedisArtifactClient`]) rather than internal traits, so exercising `download` and
     //! `submit_aggregation_proof` requires real gRPC and RESP responses over localhost.
 
-    use std::{num::NonZeroU64, sync::Arc, time::Duration};
+    use std::{
+        collections::HashMap,
+        num::NonZeroU64,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use alloy_primitives::{Address, B256};
     use alloy_provider::ProviderBuilder;
     use async_trait::async_trait;
-    use base_proof_zk_host::{ProofJobAttempt, ZkProver, ZkProverError};
+    use base_proof_zk_host::{ProofJobAttempt, ZkDownloadRequest, ZkProver, ZkProverError};
     use base_proof_zk_witness::fetcher::{OPSuccinctDataFetcher, RPCConfig};
-    use base_prover_service_protocol::{
-        SessionType, SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm,
-    };
+    use base_prover_service_protocol::{SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm};
     use chrono::DateTime;
     use sp1_cluster_artifact::redis::RedisArtifactClient;
     use sp1_cluster_common::{
@@ -1121,9 +1166,13 @@ mod tests {
         },
     };
     use sp1_cluster_utils::ArtifactStoreConfig;
-    use sp1_sdk::SP1VerifyingKey;
+    use sp1_prover_types::{Artifact, ArtifactClient as _, ArtifactType};
+    use sp1_sdk::{
+        ProofFromNetwork, SP1_CIRCUIT_VERSION, SP1ProofMode, SP1ProofWithPublicValues,
+        SP1PublicValues, SP1VerifyingKey,
+    };
     use tokio::{
-        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
     };
     use tonic::{
@@ -1508,18 +1557,22 @@ mod tests {
         }
     }
 
-    /// Minimal RESP server that answers every key/hash lookup as missing so
-    /// [`RedisArtifactClient::download_with_type`] fails immediately with a permanent
-    /// "artifact not found" error instead of waiting for connection retries.
-    async fn spawn_missing_redis_server() -> (String, tokio::task::JoinHandle<()>) {
+    /// Minimal in-memory RESP server supporting inline artifact uploads (`MULTI`/`SET`/`UNLINK`/
+    /// `EXEC`) and downloads (`HGET`/`HLEN`/`GET`) so [`RedisArtifactClient`] tests can exercise
+    /// both missing-artifact and corrupted-proof download paths over localhost.
+    async fn spawn_fake_redis_server() -> (String, tokio::task::JoinHandle<()>) {
+        let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redis stub");
         let addr = listener.local_addr().expect("redis stub addr");
         let handle = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                let store = Arc::clone(&store);
                 tokio::spawn(async move {
                     let (read_half, mut write_half) = stream.into_split();
                     let mut reader = BufReader::new(read_half);
                     let mut line = String::new();
+                    let mut in_tx = false;
+                    let mut queued: Vec<Vec<u8>> = Vec::new();
                     loop {
                         line.clear();
                         let Ok(n) = reader.read_line(&mut line).await else { break };
@@ -1530,24 +1583,72 @@ mod tests {
                             continue;
                         }
                         let count: usize = line[1..].trim().parse().unwrap_or(0);
-                        let mut args = Vec::with_capacity(count);
+                        let mut args: Vec<Vec<u8>> = Vec::with_capacity(count);
                         for _ in 0..count {
                             let mut len_line = String::new();
                             if reader.read_line(&mut len_line).await.unwrap_or(0) == 0 {
                                 return;
                             }
-                            let mut val_line = String::new();
-                            if reader.read_line(&mut val_line).await.unwrap_or(0) == 0 {
+                            let len: usize =
+                                len_line.trim().trim_start_matches('$').parse().unwrap_or(0);
+                            let mut buf = vec![0u8; len + 2];
+                            if reader.read_exact(&mut buf).await.is_err() {
                                 return;
                             }
-                            args.push(val_line.trim().to_ascii_uppercase());
+                            buf.truncate(len);
+                            args.push(buf);
                         }
-                        let reply: &[u8] = match args.first().map(String::as_str) {
-                            Some("HLEN") => b":0\r\n",
-                            Some("PING") => b"+PONG\r\n",
-                            _ => b"$-1\r\n",
+                        let cmd =
+                            args.first().map(|b| String::from_utf8_lossy(b).to_ascii_uppercase());
+                        let reply: Vec<u8> = match cmd.as_deref() {
+                            Some("PING") => b"+PONG\r\n".to_vec(),
+                            Some("MULTI") => {
+                                in_tx = true;
+                                queued.clear();
+                                b"+OK\r\n".to_vec()
+                            }
+                            Some("EXEC") => {
+                                in_tx = false;
+                                let mut resp = format!("*{}\r\n", queued.len()).into_bytes();
+                                for item in std::mem::take(&mut queued) {
+                                    resp.extend_from_slice(&item);
+                                }
+                                resp
+                            }
+                            Some("SET") if args.len() >= 3 => {
+                                let key = String::from_utf8_lossy(&args[1]).into_owned();
+                                store.lock().unwrap().insert(key, args[2].clone());
+                                if in_tx {
+                                    queued.push(b"+OK\r\n".to_vec());
+                                    b"+QUEUED\r\n".to_vec()
+                                } else {
+                                    b"+OK\r\n".to_vec()
+                                }
+                            }
+                            Some("UNLINK") => {
+                                if in_tx {
+                                    queued.push(b":0\r\n".to_vec());
+                                    b"+QUEUED\r\n".to_vec()
+                                } else {
+                                    b":0\r\n".to_vec()
+                                }
+                            }
+                            Some("HLEN") => b":0\r\n".to_vec(),
+                            Some("GET") if args.len() >= 2 => {
+                                let key = String::from_utf8_lossy(&args[1]);
+                                store.lock().unwrap().get(key.as_ref()).map_or_else(
+                                    || b"$-1\r\n".to_vec(),
+                                    |val| {
+                                        let mut resp = format!("${}\r\n", val.len()).into_bytes();
+                                        resp.extend_from_slice(val);
+                                        resp.extend_from_slice(b"\r\n");
+                                        resp
+                                    },
+                                )
+                            }
+                            _ => b"$-1\r\n".to_vec(),
                         };
-                        if write_half.write_all(reply).await.is_err() {
+                        if write_half.write_all(&reply).await.is_err() {
                             break;
                         }
                     }
@@ -1569,7 +1670,7 @@ mod tests {
                 .await;
         });
 
-        let (redis_url, redis_handle) = spawn_missing_redis_server().await;
+        let (redis_url, redis_handle) = spawn_fake_redis_server().await;
 
         let endpoint = format!("http://{addr}");
         let mut service_client =
@@ -1609,9 +1710,10 @@ mod tests {
                 artifact_store_config: ArtifactStoreConfig::Redis { nodes: Vec::new() },
                 service_client,
             }),
-            range_vk: Arc::new(range_vk),
-            aggregation_vk: [0; 32],
+            range_vk: Arc::new(range_vk.clone()),
+            aggregation_vk: Arc::new(range_vk),
             rollup_config_hash: B256::ZERO,
+            committed_rollup_config_hash: B256::ZERO,
             timeout: Duration::from_secs(60),
             range_cycle_limit: 1,
             range_gas_limit: 1,
@@ -1629,7 +1731,10 @@ mod tests {
         let session_id = range_session().to_backend_session_id().unwrap();
 
         let error = prover
-            .download(SessionType::Stark, &session_id)
+            .download(&ZkDownloadRequest::Compressed {
+                request: range_request(),
+                backend_session_id: session_id.clone(),
+            })
             .await
             .expect_err("missing artifact should fail download");
 
@@ -1688,7 +1793,10 @@ mod tests {
         let session_id = range_session().to_backend_session_id().unwrap();
 
         let error = prover
-            .download(SessionType::Stark, &session_id)
+            .download(&ZkDownloadRequest::Compressed {
+                request: range_request(),
+                backend_session_id: session_id.clone(),
+            })
             .await
             .expect_err("non-completed cluster request should fail download");
 
@@ -1712,7 +1820,10 @@ mod tests {
         let session_id = range_session().to_backend_session_id().unwrap();
 
         let error = prover
-            .download(SessionType::Stark, &session_id)
+            .download(&ZkDownloadRequest::Compressed {
+                request: range_request(),
+                backend_session_id: session_id.clone(),
+            })
             .await
             .expect_err("cluster RPC failure should fail download");
 
@@ -1724,5 +1835,84 @@ mod tests {
             matches!(error, ZkProverError::Backend(_)),
             "cluster RPC failure should stay generic Backend error, got: {error:?}"
         );
+    }
+
+    async fn upload_mock_compressed_proof(prover: &ClusterZkProver, session: &ClusterSessionId) {
+        let mock = SP1ProofWithPublicValues::create_mock_proof(
+            &prover.config.range_vk,
+            SP1PublicValues::new(),
+            SP1ProofMode::Compressed,
+            SP1_CIRCUIT_VERSION,
+        );
+        let network_proof = ProofFromNetwork {
+            proof: mock.proof,
+            public_values: mock.public_values,
+            sp1_version: mock.sp1_version,
+        };
+        let ClusterArtifactStore::Redis(ref client) = prover.config.cluster.artifact_store else {
+            panic!("fake cluster prover must use Redis artifact store");
+        };
+        let artifact = Artifact::from(session.proof_output_id.clone());
+        client
+            .upload_with_type(&artifact, ArtifactType::Proof, network_proof)
+            .await
+            .expect("upload mock proof to fake Redis");
+    }
+
+    #[tokio::test]
+    async fn download_emits_verification_error_when_downloaded_proof_is_invalid() {
+        let (prover, tasks) =
+            spawn_fake_cluster_prover(FakeClusterGet::Status(ProofRequestStatus::Completed)).await;
+        let session = range_session();
+        upload_mock_compressed_proof(&prover, &session).await;
+        let session_id = session.to_backend_session_id().unwrap();
+
+        let error = prover
+            .download(&ZkDownloadRequest::Compressed {
+                request: range_request(),
+                backend_session_id: session_id.clone(),
+            })
+            .await
+            .expect_err("invalid compressed proof must fail verification on download");
+
+        for task in tasks {
+            task.abort();
+        }
+
+        assert!(matches!(
+            error,
+            ZkProverError::Verification { ref backend_session_id, .. }
+                if backend_session_id == &session_id
+        ));
+    }
+
+    #[tokio::test]
+    async fn submit_aggregation_proof_emits_verification_error_when_range_proof_is_invalid() {
+        let (prover, tasks) =
+            spawn_fake_cluster_prover(FakeClusterGet::RpcError(tonic::Code::NotFound, "missing"))
+                .await;
+        let session = range_session();
+        upload_mock_compressed_proof(&prover, &session).await;
+        let range_session_id = session.to_backend_session_id().unwrap();
+
+        let error = prover
+            .submit_aggregation_proof(
+                &aggregation_request(),
+                "session-1",
+                &FIRST_JOB_ATTEMPT,
+                &range_session_id,
+            )
+            .await
+            .expect_err("invalid range proof must fail verification before aggregation");
+
+        for task in tasks {
+            task.abort();
+        }
+
+        assert!(matches!(
+            error,
+            ZkProverError::Verification { ref backend_session_id, .. }
+                if backend_session_id == &range_session_id
+        ));
     }
 }
