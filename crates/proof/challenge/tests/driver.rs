@@ -2171,3 +2171,308 @@ async fn test_step_skips_bond_claiming_while_proof_is_pending_and_caps_one_tx_pe
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[2].to, Some(addr(2)));
 }
+
+#[tokio::test]
+async fn test_step_zk_decode_error_deletes_corrupt_session_with_guards_and_reproves() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Succeeded,
+            proof: vec![0xDE, 0xAD],
+            proof_after_delete: Some(SnarkReceiptFixture::plonk_receipt_bytes(
+                [0x5a, 0x09, 0x3a, 0x2f],
+                "cafe",
+            )),
+            generation: Some(12),
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+
+    // Step 1 initiates the ZK session.
+    driver.step().await.unwrap();
+    assert_zk_requests(&zk, 1);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    // Step 2 polls corrupt Succeeded bytes, deletes with Succeeded + generation guards, and reproves.
+    driver.step().await.unwrap();
+    assert_zk_requests(&zk, 2);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+    assert_eq!(
+        zk.state.lock().unwrap().delete_requests,
+        vec![DeleteProofRequest {
+            session_id: zk_session(),
+            expected_status: Some(ProofStatus::Succeeded),
+            expected_generation: Some(12),
+        }],
+    );
+    assert!(tx.recorded_calls().is_empty());
+
+    // Step 3 polls the freshly generated valid receipt and submits the challenge.
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert!(!driver.proof_manager.is_ignored(addr(0)));
+}
+
+#[tokio::test]
+async fn test_step_zk_malformed_succeeded_deletes_corrupt_session_and_reproves() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Succeeded,
+            omit_result_on_success: true,
+            proof_after_delete: Some(SnarkReceiptFixture::plonk_receipt_bytes(
+                [0x5a, 0x09, 0x3a, 0x2f],
+                "cafe",
+            )),
+            generation: Some(3),
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+
+    driver.step().await.unwrap();
+    driver.step().await.unwrap();
+    assert_eq!(
+        zk.state.lock().unwrap().delete_requests,
+        vec![DeleteProofRequest {
+            session_id: zk_session(),
+            expected_status: Some(ProofStatus::Succeeded),
+            expected_generation: Some(3),
+        }],
+    );
+    assert_zk_requests(&zk, 2);
+
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+}
+
+#[tokio::test]
+async fn test_step_zk_corrupt_session_ignores_game_on_second_corrupt_result() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Succeeded,
+            proof: vec![0xDE, 0xAD],
+            generation: Some(4),
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+
+    // Step 1 initiates; step 2 deletes corrupt session and reproves; step 3 polls corrupt bytes again.
+    driver.step().await.unwrap();
+    driver.step().await.unwrap();
+    assert_eq!(zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&zk, 2);
+
+    driver.step().await.unwrap();
+    assert!(driver.proof_manager.is_ignored(addr(0)));
+    assert_eq!(driver.proof_manager.ignored_games_len(), 1);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert_eq!(driver.proof_manager.backed_off_games_len(), 0);
+    assert_eq!(zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&zk, 2);
+    assert!(tx.recorded_calls().is_empty());
+
+    // Subsequent steps stay idle and do not pay for another SNARK proof.
+    driver.step().await.unwrap();
+    assert_zk_requests(&zk, 2);
+    assert_eq!(zk.state.lock().unwrap().delete_requests.len(), 1);
+}
+
+#[tokio::test]
+async fn test_step_zk_corrupt_session_repeat_drops_without_ignoring_when_already_disputed() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Succeeded,
+            proof: vec![0xDE, 0xAD],
+            generation: Some(4),
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        Arc::clone(&verifier),
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+
+    // Step 1 initiates; step 2 deletes corrupt session and reproves.
+    driver.step().await.unwrap();
+    driver.step().await.unwrap();
+    assert_eq!(zk.state.lock().unwrap().delete_requests.len(), 1);
+
+    // Another challenger disputes the game while the replacement ZK proof runs.
+    verifier.games.lock().unwrap().get_mut(&addr(0)).unwrap().zk_prover = ZK_PROVER_ADDR;
+    factory.games.lock().unwrap().clear();
+
+    // Step 3 polls corrupt bytes again, checks chain state, and drops cleanly without ignoring.
+    driver.step().await.unwrap();
+    assert!(!driver.proof_manager.is_ignored(addr(0)));
+    assert_eq!(driver.proof_manager.ignored_games_len(), 0);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert!(tx.recorded_calls().is_empty());
+}
+
+#[tokio::test]
+async fn test_step_zk_corrupt_delete_failed_precondition_replays_peer_session() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Succeeded,
+            proof: vec![0xDE, 0xAD],
+            generation: Some(8),
+            delete_error_codes: std::collections::VecDeque::from([
+                ProverServiceClientError::ERROR_FAILED_PRECONDITION,
+            ]),
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+
+    driver.step().await.unwrap();
+    // FAILED_PRECONDITION means a peer already replaced the corrupt session, so prove_block_range replays.
+    driver.step().await.unwrap();
+    assert_eq!(zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&zk, 2);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    // Peer's replacement session now returns a valid proof.
+    complete_zk_proof(&zk);
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+}
+
+#[tokio::test]
+async fn test_step_zk_corrupt_delete_ok_then_prove_error_does_not_redelete() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Succeeded,
+            proof: vec![0xDE, 0xAD],
+            proof_after_delete: Some(SnarkReceiptFixture::plonk_receipt_bytes(
+                [0x5a, 0x09, 0x3a, 0x2f],
+                "cafe",
+            )),
+            generation: Some(9),
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+
+    driver.step().await.unwrap();
+    assert_zk_requests(&zk, 1);
+
+    // Delete succeeds, then prove_block_range returns a transient UNAVAILABLE error.
+    zk.state
+        .lock()
+        .unwrap()
+        .prove_error_codes
+        .push_back(ProverServiceClientError::ERROR_UNAVAILABLE);
+    driver.step().await.unwrap();
+    assert_eq!(zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&zk, 2);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    // Next step retries prove_block_range without calling delete_proof_request again.
+    driver.step().await.unwrap();
+    assert_eq!(zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&zk, 3);
+
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+}
+
+#[tokio::test]
+async fn test_step_zk_corrupt_delete_transport_error_retries_delete_without_replaying() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Succeeded,
+            proof: vec![0xDE, 0xAD],
+            proof_after_delete: Some(SnarkReceiptFixture::plonk_receipt_bytes(
+                [0x5a, 0x09, 0x3a, 0x2f],
+                "cafe",
+            )),
+            generation: Some(15),
+            delete_error_codes: std::collections::VecDeque::from([
+                ProverServiceClientError::ERROR_UNAVAILABLE,
+            ]),
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+
+    driver.step().await.unwrap();
+    assert_zk_requests(&zk, 1);
+
+    // Step 2 attempts delete, hits UNAVAILABLE, and must NOT call prove_block_range yet.
+    driver.step().await.unwrap();
+    assert_eq!(zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&zk, 1);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    // Step 3 retries delete (succeeds) and then reproves.
+    driver.step().await.unwrap();
+    assert_eq!(zk.state.lock().unwrap().delete_requests.len(), 2);
+    assert_zk_requests(&zk, 2);
+
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+}

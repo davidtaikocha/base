@@ -74,7 +74,7 @@ base_metrics::define_metrics! {
     #[describe("Total number of retryable prover session failures by reason")]
     #[label(
         name = "reason",
-        default = ["timeout", "malformed", "failed", "tee_validation_failed"]
+        default = ["timeout", "malformed", "failed", "tee_validation_failed", "zk_decode_failed"]
     )]
     proof_session_failures_total: counter,
 
@@ -90,8 +90,21 @@ base_metrics::define_metrics! {
     )]
     zk_invalid_proof_total: counter,
 
-    #[describe("Number of games ignored after terminal proof-submission reverts")]
+    #[describe("Number of games terminally ignored until restart")]
     ignored_games: gauge,
+
+    #[describe("Total number of dispute games terminally ignored by reason")]
+    #[label(
+        name = "reason",
+        default = [
+            "invalid_proof",
+            "invalid_parent_game",
+            "l1_origin_too_old",
+            "zk_decode_failed",
+            "zk_malformed"
+        ]
+    )]
+    dispute_game_ignored_total: counter,
 
     #[describe("Total number of TEE proof attempts")]
     tee_proof_attempts_total: counter,
@@ -222,6 +235,24 @@ impl ChallengerMetrics {
     /// (e.g. signature or root mismatch) and is being retried via the ZK
     /// fallback path.
     pub const PROOF_FAILURE_TEE_VALIDATION: &str = "tee_validation_failed";
+
+    /// Label value for a `Succeeded` ZK proof whose receipt failed local decoding.
+    pub const PROOF_FAILURE_ZK_DECODE: &str = "zk_decode_failed";
+
+    /// Label value for a game ignored after the onchain verifier rejected a ZK proof.
+    pub const IGNORE_REASON_INVALID_PROOF: &str = "invalid_proof";
+
+    /// Label value for a game ignored after submission reverted with `InvalidParentGame`.
+    pub const IGNORE_REASON_INVALID_PARENT_GAME: &str = "invalid_parent_game";
+
+    /// Label value for a game ignored after submission reverted with `L1OriginTooOld`.
+    pub const IGNORE_REASON_L1_ORIGIN_TOO_OLD: &str = "l1_origin_too_old";
+
+    /// Label value for a game ignored after repeated undecodable `Succeeded` ZK proofs.
+    pub const IGNORE_REASON_ZK_DECODE_FAILED: &str = "zk_decode_failed";
+
+    /// Label value for a game ignored after repeated `Succeeded` ZK responses without a result.
+    pub const IGNORE_REASON_ZK_MALFORMED: &str = "zk_malformed";
 
     /// Label value when `starting_block_number >= l2_block_number`.
     pub const STRUCTURAL_ERROR_INVALID_BLOCK_RANGE: &str = "invalid_block_range";
